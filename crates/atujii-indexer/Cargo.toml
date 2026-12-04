@@ -4,18 +4,22 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Cross-platform file scanner (BLAKE3), external tool discovery, FFmpeg video pipeline, and F3D 3D rendering pipeline"
+description = "Cross-platform incremental scanner (BLAKE3), image/ComfyUI metadata, FFmpeg video pipeline, and glTF/OBJ/F3D 3D pipeline"
 
 [dependencies]
 async-trait.workspace = true
 atujii-core.workspace = true
 atujii-proto.workspace = true
 blake3.workspace = true
+gltf.workspace = true
+image.workspace = true
+png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+walkdir.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

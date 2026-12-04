@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Atujii Zero-UI edge node daemon (Axum HTTP + Streamable HTTP / stdio MCP + local SQLite/sqlite-vec)"
+description = "Atujii Zero-UI edge node daemon (Axum HTTP + Streamable HTTP / stdio MCP + local SQLite/sqlite-vec + background worker)"
 
 [[bin]]
 name = "atujii-node"
@@ -24,6 +24,7 @@ rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 toml.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

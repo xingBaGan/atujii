@@ -4,12 +4,18 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Local-first SigLIP 2 ONNX inference abstraction and optional Gemini API fallback provider"
+description = "Local-first SigLIP 2 ONNX inference (ort) and optional Gemini API fallback provider"
 
 [dependencies]
 async-trait.workspace = true
 atujii-proto.workspace = true
+base64.workspace = true
+image.workspace = true
+ort.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
 tracing.workspace = true

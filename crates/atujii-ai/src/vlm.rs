@@ -1,6 +1,9 @@
 use async_trait::async_trait;
 use atujii_proto::GeminiFallbackConfig;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::embedding::AiError;
 
@@ -10,6 +13,7 @@ pub struct ShotDescription {
     pub caption: String,
     pub camera_motion: Option<String>,
     pub shot_type: Option<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
 }
 
@@ -28,11 +32,15 @@ pub trait VlmProvider: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct GeminiFallbackProvider {
     config: GeminiFallbackConfig,
+    client: reqwest::Client,
 }
 
 impl GeminiFallbackProvider {
     pub fn new(config: GeminiFallbackConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            client: reqwest::Client::new(),
+        }
     }
 
     pub fn config(&self) -> &GeminiFallbackConfig {
@@ -48,14 +56,92 @@ impl VlmProvider for GeminiFallbackProvider {
 
     async fn describe_contact_sheet(
         &self,
-        _image_bytes: &[u8],
-        _prompt_hint: Option<&str>,
+        image_bytes: &[u8],
+        prompt_hint: Option<&str>,
     ) -> Result<ShotDescription, AiError> {
         if !self.config.enabled {
             return Err(AiError::FallbackDisabled);
         }
-        Err(AiError::NotImplemented(
-            "Gemini API multimodal captioning client (Phase 2)",
-        ))
+
+        let api_key = std::env::var(&self.config.api_key_env)
+            .map_err(|_| AiError::MissingEnvVar(self.config.api_key_env.clone()))?;
+
+        let b64 = BASE64_STD.encode(image_bytes);
+        let mime_type = if image_bytes.starts_with(b"\x89PNG") {
+            "image/png"
+        } else if image_bytes.starts_with(b"RIFF") {
+            "image/webp"
+        } else {
+            "image/jpeg"
+        };
+
+        let instruction = format!(
+            "Analyze this video frame or contact sheet for an AI video generation asset library. \
+             Return ONLY valid JSON with keys: \
+             {{\"caption\": string (concise Chinese+English scene description), \
+             \"camera_motion\": string|null (e.g. static, pan, tilt, dolly_in, tracking), \
+             \"shot_type\": string|null (e.g. close_up, medium, wide, aerial), \
+             \"tags\": string[]}}. {}",
+            prompt_hint.unwrap_or("")
+        );
+
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
+            self.config.model, api_key
+        );
+
+        let body = json!({
+            "contents": [{
+                "parts": [
+                    { "text": instruction },
+                    { "inline_data": { "mime_type": mime_type, "data": b64 } }
+                ]
+            }],
+            "generationConfig": {
+                "responseMimeType": "application/json"
+            }
+        });
+
+        let resp = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AiError::Http(format!("Gemini request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(AiError::Http(format!("Gemini HTTP {status}: {text}")));
+        }
+
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| AiError::Http(format!("Gemini JSON decode failed: {e}")))?;
+
+        let raw_text = payload
+            .pointer("/candidates/0/content/parts/0/text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AiError::Http("Gemini response missing candidate text".into()))?;
+
+        serde_json::from_str::<ShotDescription>(raw_text)
+            .map_err(|e| AiError::Http(format!("failed to parse Gemini ShotDescription JSON: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn gemini_fallback_refuses_calls_when_disabled_by_default() {
+        let provider = GeminiFallbackProvider::new(GeminiFallbackConfig::default());
+        assert!(!provider.is_enabled());
+        assert!(matches!(
+            provider.describe_contact_sheet(b"fake", None).await,
+            Err(AiError::FallbackDisabled)
+        ));
     }
 }

@@ -44,6 +44,8 @@ cache_dir = "./cache"
 # Mandatory vector model contract shared across all federated nodes
 embedding_model_id = "siglip2-base-patch16-naflex-v1"
 onnx_model_dir = "./models/siglip2-base-patch16-naflex-v1"
+# Optional path to ONNX Runtime shared library (otherwise uses ORT_DYLIB_PATH / system path)
+# onnx_runtime_dylib_path = "C:/onnxruntime/lib/onnxruntime.dll"
 # Execution provider preference: "auto" | "cuda" | "directml" | "coreml" | "cpu"
 # "auto" prefers CUDA -> DirectML on Windows, CoreML on macOS, CUDA on Linux, falling back to CPU.
 execution_provider = "auto"

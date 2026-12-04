@@ -1,0 +1,361 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use atujii_ai::{EmbeddingProvider, VlmProvider};
+use atujii_core::{JobQueue, MetadataStore, VectorStore};
+use atujii_indexer::{Model3dPipeline, VideoPipeline, resolve_asset_local_path};
+use atujii_proto::{
+    Job, JobType, Modality, NewJob, VectorEntityType, VectorPayload, VectorRecord,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+/// Persistent background job worker draining SQLite `jobs` (`video_shots`, `3d_views`, `embed_siglip`, optional `vlm_caption`).
+#[derive(Clone)]
+pub struct JobWorker {
+    pub cache_dir: PathBuf,
+    pub metadata: Arc<dyn MetadataStore>,
+    pub vectors: Arc<dyn VectorStore>,
+    pub jobs: Arc<dyn JobQueue>,
+    pub video_pipeline: Arc<dyn VideoPipeline>,
+    pub model3d_pipeline: Arc<dyn Model3dPipeline>,
+    pub embedder: Arc<dyn EmbeddingProvider>,
+    pub vlm: Arc<dyn VlmProvider>,
+    pub has_ffmpeg: bool,
+    pub has_f3d: bool,
+}
+
+impl JobWorker {
+    fn claimable_job_types(&self) -> Vec<JobType> {
+        let mut types = Vec::new();
+        if self.has_ffmpeg {
+            types.push(JobType::VideoShots);
+        }
+        if self.has_f3d {
+            types.push(JobType::Views3d);
+        }
+        if self.embedder.is_ready() {
+            types.push(JobType::EmbedSiglip);
+        }
+        if self.vlm.is_enabled() {
+            types.push(JobType::VlmCaption);
+        }
+        types
+    }
+
+    /// Recovers stale `running` jobs from previous unclean node shutdowns.
+    pub async fn recover_stale_jobs(&self) -> Result<u64> {
+        let count = self.jobs.requeue_stale_running_jobs(60_000).await?;
+        if count > 0 {
+            warn!(count, "requeued stale running jobs after node restart");
+        }
+        Ok(count)
+    }
+
+    /// Claims and executes at most one ready job. Returns `Ok(true)` if a job was processed.
+    pub async fn process_one_job(&self) -> Result<bool> {
+        let allowed = self.claimable_job_types();
+        if allowed.is_empty() {
+            return Ok(false);
+        }
+
+        let Some(job) = self.jobs.claim_next_job(Some(&allowed)).await? else {
+            return Ok(false);
+        };
+
+        debug!(job_id = %job.id, job_type = %job.job_type, asset_id = ?job.asset_id, "claimed job");
+        match self.execute_job(&job).await {
+            Ok(()) => {
+                self.jobs.complete_job(&job.id).await?;
+                info!(job_id = %job.id, job_type = %job.job_type, "job succeeded");
+            }
+            Err((err_msg, retryable)) => {
+                let updated = self.jobs.fail_job(&job.id, &err_msg, retryable).await?;
+                warn!(
+                    job_id = %job.id,
+                    job_type = %job.job_type,
+                    status = %updated.status,
+                    attempts = updated.attempts,
+                    error = %err_msg,
+                    "job execution failed"
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    async fn execute_job(&self, job: &Job) -> Result<(), (String, bool)> {
+        let Some(ref asset_id) = job.asset_id else {
+            return Err(("job missing asset_id".into(), false));
+        };
+
+        let asset = self
+            .metadata
+            .get_asset(asset_id)
+            .await
+            .map_err(|e| (e.to_string(), true))?
+            .ok_or_else(|| (format!("asset '{asset_id}' not found"), false))?;
+
+        let node = self
+            .metadata
+            .get_node(&asset.node_id)
+            .await
+            .map_err(|e| (e.to_string(), true))?
+            .ok_or_else(|| (format!("node '{}' not found", asset.node_id), false))?;
+
+        match job.job_type {
+            JobType::VideoShots => {
+                let local_path = resolve_asset_local_path(&node, &asset.rel_path)
+                    .ok_or_else(|| (format!("source video '{}' not found", asset.rel_path), false))?;
+                let shots = self
+                    .video_pipeline
+                    .detect_shots(&local_path, &asset.id, &self.cache_dir.join("shots"))
+                    .await
+                    .map_err(|e| (e.to_string(), true))?;
+                self.metadata
+                    .replace_video_shots(&asset.id, &shots)
+                    .await
+                    .map_err(|e| (e.to_string(), true))?;
+
+                // Queue downstream SigLIP 2 embedding for the newly extracted shot keyframes
+                let _ = self
+                    .jobs
+                    .enqueue_job(&NewJob {
+                        asset_id: Some(asset.id.clone()),
+                        job_type: JobType::EmbedSiglip,
+                        priority: 10,
+                        max_attempts: 3,
+                        payload: None,
+                    })
+                    .await;
+
+                if self.vlm.is_enabled() {
+                    let _ = self
+                        .jobs
+                        .enqueue_job(&NewJob {
+                            asset_id: Some(asset.id.clone()),
+                            job_type: JobType::VlmCaption,
+                            priority: 1,
+                            max_attempts: 2,
+                            payload: None,
+                        })
+                        .await;
+                }
+                Ok(())
+            }
+            JobType::Views3d => {
+                let local_path = resolve_asset_local_path(&node, &asset.rel_path)
+                    .ok_or_else(|| (format!("source 3D model '{}' not found", asset.rel_path), false))?;
+                let views = self
+                    .model3d_pipeline
+                    .render_standard_views(&local_path, &asset.id, &self.cache_dir.join("3d_views"))
+                    .await
+                    .map_err(|e| (e.to_string(), true))?;
+                self.metadata
+                    .replace_model_views(&asset.id, &views)
+                    .await
+                    .map_err(|e| (e.to_string(), true))?;
+
+                let _ = self
+                    .jobs
+                    .enqueue_job(&NewJob {
+                        asset_id: Some(asset.id.clone()),
+                        job_type: JobType::EmbedSiglip,
+                        priority: 10,
+                        max_attempts: 3,
+                        payload: None,
+                    })
+                    .await;
+                Ok(())
+            }
+            JobType::EmbedSiglip => {
+                let model_id = self.embedder.contract().model_id.clone();
+                let mut records = Vec::new();
+
+                match asset.modality {
+                    Modality::Image => {
+                        let local_path = resolve_asset_local_path(&node, &asset.rel_path)
+                            .ok_or_else(|| (format!("image '{}' not found", asset.rel_path), false))?;
+                        let bytes = tokio::fs::read(&local_path)
+                            .await
+                            .map_err(|e| (e.to_string(), false))?;
+                        let vec = self
+                            .embedder
+                            .embed_image_bytes(&bytes)
+                            .await
+                            .map_err(|e| (e.to_string(), true))?;
+                        records.push(VectorRecord {
+                            id: format!("img:{}:{model_id}", asset.id),
+                            payload: VectorPayload {
+                                embedding_model_id: model_id.clone(),
+                                entity_type: VectorEntityType::Image,
+                                entity_id: asset.id.clone(),
+                                asset_id: asset.id.clone(),
+                                owner_id: asset.owner_id.clone(),
+                                space_id: asset.space_id.clone(),
+                                visibility: asset.visibility,
+                                license: asset.license,
+                                node_id: asset.node_id.clone(),
+                                modality: asset.modality,
+                                timestamp_ms: None,
+                                view_angle: None,
+                            },
+                            embedding: vec,
+                        });
+                    }
+                    Modality::Video => {
+                        let shots = self
+                            .metadata
+                            .list_video_shots(&asset.id)
+                            .await
+                            .map_err(|e| (e.to_string(), true))?;
+                        for shot in shots {
+                            let Some(proxy) = shot.keyframe_proxy_path.as_deref() else {
+                                continue;
+                            };
+                            let proxy_path = Path::new(proxy);
+                            if !proxy_path.is_file() {
+                                continue;
+                            }
+                            let bytes = tokio::fs::read(proxy_path)
+                                .await
+                                .map_err(|e| (e.to_string(), true))?;
+                            let vec = self
+                                .embedder
+                                .embed_image_bytes(&bytes)
+                                .await
+                                .map_err(|e| (e.to_string(), true))?;
+                            records.push(VectorRecord {
+                                id: format!("shot:{}:{model_id}", shot.id),
+                                payload: VectorPayload {
+                                    embedding_model_id: model_id.clone(),
+                                    entity_type: VectorEntityType::VideoShot,
+                                    entity_id: shot.id.clone(),
+                                    asset_id: asset.id.clone(),
+                                    owner_id: asset.owner_id.clone(),
+                                    space_id: asset.space_id.clone(),
+                                    visibility: asset.visibility,
+                                    license: asset.license,
+                                    node_id: asset.node_id.clone(),
+                                    modality: asset.modality,
+                                    timestamp_ms: Some(shot.keyframe_ms),
+                                    view_angle: None,
+                                },
+                                embedding: vec,
+                            });
+                        }
+                    }
+                    Modality::Model3d => {
+                        let views = self
+                            .metadata
+                            .list_model_views(&asset.id)
+                            .await
+                            .map_err(|e| (e.to_string(), true))?;
+                        for view in views {
+                            let proxy_path = self.cache_dir.join(&view.proxy_path);
+                            if !proxy_path.is_file() {
+                                continue;
+                            }
+                            let bytes = tokio::fs::read(&proxy_path)
+                                .await
+                                .map_err(|e| (e.to_string(), true))?;
+                            let vec = self
+                                .embedder
+                                .embed_image_bytes(&bytes)
+                                .await
+                                .map_err(|e| (e.to_string(), true))?;
+                            records.push(VectorRecord {
+                                id: format!("view:{}:{model_id}", view.id),
+                                payload: VectorPayload {
+                                    embedding_model_id: model_id.clone(),
+                                    entity_type: VectorEntityType::ModelView,
+                                    entity_id: view.id.clone(),
+                                    asset_id: asset.id.clone(),
+                                    owner_id: asset.owner_id.clone(),
+                                    space_id: asset.space_id.clone(),
+                                    visibility: asset.visibility,
+                                    license: asset.license,
+                                    node_id: asset.node_id.clone(),
+                                    modality: asset.modality,
+                                    timestamp_ms: None,
+                                    view_angle: Some(view.view_angle),
+                                },
+                                embedding: vec,
+                            });
+                        }
+                    }
+                    Modality::Audio => {}
+                }
+
+                if !records.is_empty() {
+                    self.vectors
+                        .upsert_vectors(&records)
+                        .await
+                        .map_err(|e| (e.to_string(), true))?;
+                }
+                Ok(())
+            }
+            JobType::VlmCaption => {
+                let mut shots = self
+                    .metadata
+                    .list_video_shots(&asset.id)
+                    .await
+                    .map_err(|e| (e.to_string(), true))?;
+                for shot in &mut shots {
+                    if shot.caption.is_some() {
+                        continue;
+                    }
+                    let Some(proxy) = shot.keyframe_proxy_path.as_deref() else {
+                        continue;
+                    };
+                    let bytes = tokio::fs::read(proxy)
+                        .await
+                        .map_err(|e| (e.to_string(), true))?;
+                    let desc = self
+                        .vlm
+                        .describe_contact_sheet(&bytes, None)
+                        .await
+                        .map_err(|e| (e.to_string(), true))?;
+                    shot.caption = Some(desc.caption);
+                    shot.camera_motion = desc.camera_motion;
+                    shot.shot_type = desc.shot_type;
+                }
+                self.metadata
+                    .replace_video_shots(&asset.id, &shots)
+                    .await
+                    .map_err(|e| (e.to_string(), true))?;
+                Ok(())
+            }
+            other => Err((format!("unsupported worker job_type '{other}'"), false)),
+        }
+    }
+
+    /// Runs the background polling loop until `shutdown` is cancelled.
+    pub async fn run_loop(self, shutdown: CancellationToken) {
+        let _ = self.recover_stale_jobs().await;
+        loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            match self.process_one_job().await {
+                Ok(true) => continue,
+                Ok(false) => {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                }
+                Err(err) => {
+                    warn!("background worker error: {err}");
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                    }
+                }
+            }
+        }
+        info!("background job worker stopped");
+    }
+}

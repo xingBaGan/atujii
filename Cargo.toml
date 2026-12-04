@@ -58,5 +58,15 @@ anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
+# Media, 3D & AI (Step 2)
+walkdir = "2.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+png = "0.18"
+gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
+ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "tracing", "load-dynamic", "api-22", "cuda", "directml", "coreml"] }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+base64 = "0.22"
+
 # Testing
 tempfile = "3.19"

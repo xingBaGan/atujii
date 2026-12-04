@@ -137,6 +137,10 @@ pub struct AiConfig {
     pub embedding_model_id: String,
     #[serde(default = "default_onnx_model_dir")]
     pub onnx_model_dir: String,
+    /// Optional explicit path to `onnxruntime.dll` / `libonnxruntime.dylib` / `libonnxruntime.so`.
+    /// When omitted, falls back to `ORT_DYLIB_PATH` or standard OS shared library search.
+    #[serde(default)]
+    pub onnx_runtime_dylib_path: Option<String>,
     #[serde(default)]
     pub execution_provider: ExecutionProviderPreference,
     #[serde(default)]
@@ -148,6 +152,7 @@ impl Default for AiConfig {
         Self {
             embedding_model_id: default_embedding_model_id(),
             onnx_model_dir: default_onnx_model_dir(),
+            onnx_runtime_dylib_path: None,
             execution_provider: ExecutionProviderPreference::Auto,
             gemini: GeminiFallbackConfig::default(),
         }
