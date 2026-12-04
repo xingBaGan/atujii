@@ -1,0 +1,13 @@
+target/
+.git/
+data/
+cache/
+models/
+runtime/
+*.db
+*.db-wal
+*.db-shm
+config.toml
+config.local.toml
+.env
+.DS_Store

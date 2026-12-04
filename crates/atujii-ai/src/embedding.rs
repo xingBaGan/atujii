@@ -230,21 +230,47 @@ impl Siglip2OnnxProvider {
                 model_dir.display()
             ))
         })?;
-        let text_onnx =
-            find_first_existing(model_dir, &["text_model.onnx", "siglip2_text.onnx", "text.onnx"])
-                .ok_or_else(|| {
-                    AiError::NotReady(format!(
-                        "missing text_model.onnx in '{}'",
-                        model_dir.display()
-                    ))
-                })?;
-        let vision_onnx = find_first_existing(
+        let text_onnx = find_first_existing(
             model_dir,
-            &["vision_model.onnx", "siglip2_vision.onnx", "vision.onnx"],
+            &[
+                "text_model.onnx",
+                "text_model_fp16.onnx",
+                "text_model_int8.onnx",
+                "onnx/text_model.onnx",
+                "onnx/text_model_fp16.onnx",
+                "onnx/text_model_int8.onnx",
+                "siglip2_text.onnx",
+                "text.onnx",
+            ],
         )
         .ok_or_else(|| {
             AiError::NotReady(format!(
-                "missing vision_model.onnx in '{}'",
+                "missing text_model*.onnx in '{}' (or '{}/onnx')",
+                model_dir.display(),
+                model_dir.display()
+            ))
+        })?;
+        let vision_onnx = find_first_existing(
+            model_dir,
+            &[
+                "vision_model.onnx",
+                "vision_model_fp16.onnx",
+                "vision_model_q4f16.onnx",
+                "vision_model_q4.onnx",
+                "vision_model_int8.onnx",
+                "onnx/vision_model.onnx",
+                "onnx/vision_model_fp16.onnx",
+                "onnx/vision_model_q4f16.onnx",
+                "onnx/vision_model_q4.onnx",
+                "onnx/vision_model_int8.onnx",
+                "siglip2_vision.onnx",
+                "vision.onnx",
+            ],
+        )
+        .ok_or_else(|| {
+            AiError::NotReady(format!(
+                "missing vision_model*.onnx in '{}' (or '{}/onnx')",
+                model_dir.display(),
                 model_dir.display()
             ))
         })?;

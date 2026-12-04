@@ -1,0 +1,30 @@
+services:
+  atujii-node:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.node
+    image: atujii/node:local
+    container_name: atujii-node
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      - ATUJII_CONFIG=/etc/atujii/config.toml
+      - RUST_LOG=info
+      # Optional Gemini fallback (only used if [ai.gemini].enabled = true in config.toml)
+      # - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      # Local config file (copy config.example.toml -> config.toml and point watch_roots to /media)
+      - ../config.toml:/etc/atujii/config.toml:ro
+      # SQLite WAL database (MUST live on local NAS SSD/volume, never SMB-shared!)
+      - atujii_data:/data
+      # Extracted frames, contact sheets, clips, and 3D render proxies
+      - atujii_cache:/cache
+      # SigLIP 2 ONNX weights (`./scripts/setup-models.sh --skip-runtime`)
+      - ../models:/models:ro
+      # Your original media library (read-only mount — originals never leave your NAS!)
+      - ${ATUJII_MEDIA_DIR:-../sample_media}:/media:ro
+
+volumes:
+  atujii_data:
+  atujii_cache:

@@ -1,0 +1,65 @@
+# Multi-arch (linux/amd64, linux/arm64) Zero-UI Edge Node image for personal NAS / Linux servers.
+# Includes: atujii-node (SQLite WAL + FTS5 + sqlite-vec), FFmpeg, F3D (headless OSMesa), and ONNX Runtime.
+#
+# Build example:
+#   docker buildx build --platform linux/amd64,linux/arm64 -f docker/Dockerfile.node -t atujii/node:latest .
+
+FROM rust:1.92-bookworm AS builder
+
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    clang \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml ./
+COPY crates ./crates
+
+RUN cargo build --release --bin atujii-node
+
+FROM debian:bookworm-slim AS runtime
+
+ARG TARGETARCH
+ARG ORT_VERSION=1.23.2
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    ffmpeg \
+    f3d \
+    libosmesa6 \
+    libegl1 \
+    libgl1-mesa-dri \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install matching architecture ONNX Runtime shared library for SigLIP 2 inference
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) ORT_ARCH="x64" ;; \
+      arm64) ORT_ARCH="aarch64" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    PKG="onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}"; \
+    mkdir -p /opt/onnxruntime/lib; \
+    curl -fL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${PKG}.tgz" -o /tmp/ort.tgz; \
+    tar -xzf /tmp/ort.tgz -C /tmp; \
+    cp -a "/tmp/${PKG}/lib/"* /opt/onnxruntime/lib/; \
+    rm -rf /tmp/ort.tgz "/tmp/${PKG}"
+
+COPY --from=builder /src/target/release/atujii-node /usr/local/bin/atujii-node
+COPY config.example.toml /etc/atujii/config.example.toml
+
+RUN mkdir -p /data /cache /models /media
+
+ENV ATUJII_CONFIG=/etc/atujii/config.toml \
+    ORT_DYLIB_PATH=/opt/onnxruntime/lib/libonnxruntime.so \
+    LD_LIBRARY_PATH=/opt/onnxruntime/lib \
+    RUST_LOG=info
+
+EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8787/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/atujii-node"]
+CMD ["serve", "--bind", "0.0.0.0:8787"]

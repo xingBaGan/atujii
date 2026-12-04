@@ -12,6 +12,7 @@ Cargo.lock
 /data/
 /cache/
 /models/
+/runtime/
 
 # Local config overrides & secrets
 config.toml
