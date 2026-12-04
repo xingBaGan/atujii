@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use walkdir::WalkDir;
 
+use crate::blender::BlenderWorker;
 use crate::image_meta::extract_image_metadata;
 use crate::model3d::inspect_model3d_metadata;
 use crate::pipeline::{IndexerError, VideoPipeline};
@@ -69,6 +70,52 @@ fn should_skip_entry(name: &str) -> bool {
         || name.eq_ignore_ascii_case("Thumbs.db")
 }
 
+/// Computes canonical POSIX `rel_path` for `path` relative to `root_dir`, handling macOS
+/// `/var` -> `/private/var` symlinks even after the target file has already been deleted.
+fn strip_root_to_posix(root_dir: &Path, path: &Path) -> Result<String, IndexerError> {
+    let rel: PathBuf = if let Ok(r) = path.strip_prefix(root_dir) {
+        r.to_path_buf()
+    } else {
+        let canon_root = root_dir
+            .canonicalize()
+            .unwrap_or_else(|_| root_dir.to_path_buf());
+        if let Ok(r) = path.strip_prefix(&canon_root) {
+            r.to_path_buf()
+        } else if let Ok(canon_path) = path.canonicalize() {
+            canon_path
+                .strip_prefix(&canon_root)
+                .map(Path::to_path_buf)
+                .map_err(|e| IndexerError::InvalidInput(format!("{}: {e}", path.display())))?
+        } else if let (Some(parent), Some(fname)) = (path.parent(), path.file_name()) {
+            let canon_parent = parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf());
+            canon_parent
+                .join(fname)
+                .strip_prefix(&canon_root)
+                .map(Path::to_path_buf)
+                .map_err(|e| IndexerError::InvalidInput(format!("{}: {e}", path.display())))?
+        } else {
+            return Err(IndexerError::InvalidInput(format!(
+                "path '{}' is outside root '{}'",
+                path.display(),
+                root_dir.display()
+            )));
+        }
+    };
+    let rel_str = rel.to_string_lossy();
+    normalize_rel_path(&rel_str).map_err(|e| IndexerError::InvalidInput(e.to_string()))
+}
+
+/// Outcome of single-file incremental ingestion (used by both `scan_root` and 7x24 `watcher`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SingleFileOutcome {
+    Ignored,
+    SkippedUnchanged,
+    Added { asset_id: String, queued_jobs: usize },
+    Updated { asset_id: String, queued_jobs: usize },
+}
+
 /// Summary returned by an incremental root scan pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanReport {
@@ -88,6 +135,7 @@ pub struct IncrementalScanner {
     metadata: Arc<dyn MetadataStore>,
     jobs: Arc<dyn JobQueue>,
     video_pipeline: Option<Arc<dyn VideoPipeline>>,
+    blender_worker: Option<BlenderWorker>,
 }
 
 impl IncrementalScanner {
@@ -104,11 +152,218 @@ impl IncrementalScanner {
             metadata,
             jobs,
             video_pipeline,
+            blender_worker: None,
         }
     }
 
+    pub fn with_blender_worker(mut self, worker: BlenderWorker) -> Self {
+        self.blender_worker = Some(worker);
+        self
+    }
+
+    /// Incrementally ingests or updates a single file under `rule`, enqueuing downstream jobs if changed.
+    pub async fn ingest_single_file(
+        &self,
+        rule: &RootPathRule,
+        path: &Path,
+    ) -> Result<SingleFileOutcome, IndexerError> {
+        if !path.is_file() {
+            return Ok(SingleFileOutcome::Ignored);
+        }
+
+        let Some(ext_raw) = path.extension().and_then(|e| e.to_str()) else {
+            return Ok(SingleFileOutcome::Ignored);
+        };
+        let Some(modality) = classify_modality(ext_raw) else {
+            return Ok(SingleFileOutcome::Ignored);
+        };
+        let ext = ext_raw.to_ascii_lowercase();
+
+        let root_dir = Path::new(&rule.path);
+        let rel_path = strip_root_to_posix(root_dir, path)?;
+        // Only apply hidden/system skip rules to segments INSIDE `root_dir`, never ancestor dirs
+        if rel_path.split('/').any(should_skip_entry) {
+            return Ok(SingleFileOutcome::Ignored);
+        }
+        let file_size = std::fs::metadata(path)?.len() as i64;
+
+        let hash_path = path.to_path_buf();
+        let content_hash = tokio::task::spawn_blocking(move || hash_file_blake3(&hash_path))
+            .await
+            .map_err(|e| IndexerError::InvalidInput(format!("hash task failed: {e}")))??;
+
+        let existing = self.metadata.get_asset_by_path(&self.node_id, &rel_path).await?;
+        if let Some(ref ex) = existing
+            && ex.content_hash == content_hash
+            && ex.file_size == file_size
+        {
+            return Ok(SingleFileOutcome::SkippedUnchanged);
+        }
+
+        let now = now_unix_ms();
+        let mut asset = match existing {
+            Some(mut ex) => {
+                ex.content_hash = content_hash;
+                ex.file_size = file_size;
+                ex.modality = modality;
+                ex.ext = ext.clone();
+                ex.sync_rev += 1;
+                ex.indexed_at = Some(now);
+                ex
+            }
+            None => Asset {
+                id: new_uuid_v7(),
+                owner_id: self.owner_id.clone(),
+                node_id: self.node_id.clone(),
+                space_id: rule.default_space_id.clone(),
+                visibility: rule.default_visibility,
+                license: rule.default_license,
+                rel_path: rel_path.clone(),
+                content_hash,
+                modality,
+                ext: ext.clone(),
+                file_size,
+                width: None,
+                height: None,
+                aspect_ratio: None,
+                duration_ms: None,
+                fps: None,
+                dominant_colors: Vec::new(),
+                extra_meta: None,
+                ai_summary: None,
+                tags: Vec::new(),
+                rating: 0,
+                sync_rev: 1,
+                created_at: now,
+                indexed_at: Some(now),
+            },
+        };
+
+        // Modality-specific metadata extraction during ingest
+        match modality {
+            Modality::Image => {
+                let p = path.to_path_buf();
+                match tokio::task::spawn_blocking(move || extract_image_metadata(&p)).await {
+                    Ok(Ok(meta)) => {
+                        asset.width = Some(meta.width);
+                        asset.height = Some(meta.height);
+                        asset.aspect_ratio = Some(meta.aspect_ratio);
+                        asset.dominant_colors = meta.dominant_colors.clone();
+                        if asset.ai_summary.is_none() {
+                            asset.ai_summary = meta.extracted_prompt_text.clone();
+                        }
+                        asset.extra_meta = meta.to_extra_meta();
+                    }
+                    Ok(Err(err)) => debug!(path = %path.display(), "image metadata skipped: {err}"),
+                    Err(err) => warn!("image metadata task failed: {err}"),
+                }
+            }
+            Modality::Video => {
+                if let Some(ref vp) = self.video_pipeline {
+                    match vp.probe(path).await {
+                        Ok(info) => {
+                            asset.width = info.width;
+                            asset.height = info.height;
+                            asset.aspect_ratio = info.aspect_ratio;
+                            asset.duration_ms = info.duration_ms;
+                            asset.fps = info.fps;
+                            asset.extra_meta = serde_json::to_value(&info).ok();
+                        }
+                        Err(err) => debug!(path = %path.display(), "ffprobe skipped: {err}"),
+                    }
+                }
+            }
+            Modality::Model3d => {
+                if ext == "blend"
+                    && let Some(ref bw) = self.blender_worker
+                    && bw.is_available()
+                {
+                    match bw.inspect_async(path).await {
+                        Ok(meta) => asset.extra_meta = serde_json::to_value(&meta).ok(),
+                        Err(err) => debug!(path = %path.display(), "blender inspect skipped: {err}"),
+                    }
+                } else {
+                    let p = path.to_path_buf();
+                    match tokio::task::spawn_blocking(move || inspect_model3d_metadata(&p)).await {
+                        Ok(Ok(meta)) => {
+                            asset.extra_meta = serde_json::to_value(&meta).ok();
+                        }
+                        Ok(Err(err)) => debug!(path = %path.display(), "3D metadata skipped: {err}"),
+                        Err(err) => warn!("3D metadata task failed: {err}"),
+                    }
+                }
+            }
+            Modality::Audio => {
+                if let Some(ref vp) = self.video_pipeline
+                    && let Ok(info) = vp.probe(path).await
+                {
+                    asset.duration_ms = info.duration_ms;
+                }
+            }
+        }
+
+        let is_update = asset.sync_rev > 1;
+        let asset_id = asset.id.clone();
+        self.metadata.upsert_asset(&asset).await?;
+
+        let next_jobs: &[JobType] = match modality {
+            Modality::Image => &[JobType::EmbedSiglip],
+            Modality::Video => &[JobType::VideoShots],
+            Modality::Model3d => &[JobType::Views3d],
+            Modality::Audio => &[JobType::Asr],
+        };
+
+        let mut queued_jobs = 0usize;
+        for &jt in next_jobs {
+            let priority = match jt {
+                JobType::EmbedSiglip => 10,
+                JobType::VideoShots | JobType::Views3d => 5,
+                _ => 0,
+            };
+            self.jobs
+                .enqueue_job(&NewJob {
+                    asset_id: Some(asset_id.clone()),
+                    job_type: jt,
+                    priority,
+                    max_attempts: 3,
+                    payload: None,
+                })
+                .await?;
+            queued_jobs += 1;
+        }
+
+        if is_update {
+            Ok(SingleFileOutcome::Updated {
+                asset_id,
+                queued_jobs,
+            })
+        } else {
+            Ok(SingleFileOutcome::Added {
+                asset_id,
+                queued_jobs,
+            })
+        }
+    }
+
+    /// Removes an indexed asset when the backing file has been deleted from `rule`.
+    pub async fn remove_missing_file(
+        &self,
+        rule: &RootPathRule,
+        path: &Path,
+    ) -> Result<bool, IndexerError> {
+        let root_dir = Path::new(&rule.path);
+        let Ok(rel_path) = strip_root_to_posix(root_dir, path) else {
+            return Ok(false);
+        };
+        let Some(existing) = self.metadata.get_asset_by_path(&self.node_id, &rel_path).await?
+        else {
+            return Ok(false);
+        };
+        Ok(self.metadata.delete_asset(&existing.id).await?)
+    }
+
     /// Scans a configured `RootPathRule` directory incrementally, persisting new/changed assets
-    /// and enqueuing downstream processing jobs (`video_shots`, `3d_views`, `embed_siglip`).
+    /// and enqueuing downstream processing jobs (`video_shots`, `3d_views`, `embed_siglip`, `asr`).
     pub async fn scan_root(&self, rule: &RootPathRule) -> Result<ScanReport, IndexerError> {
         let root_dir = Path::new(&rule.path);
         if !root_dir.is_dir() {
@@ -144,189 +399,29 @@ impl IncrementalScanner {
             if !entry.file_type().is_file() {
                 continue;
             }
-
             let path = entry.path();
-            let Some(ext_raw) = path.extension().and_then(|e| e.to_str()) else {
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(classify_modality)
+                .is_none()
+            {
                 continue;
-            };
-            let Some(modality) = classify_modality(ext_raw) else {
-                continue;
-            };
-            let ext = ext_raw.to_ascii_lowercase();
+            }
 
             report.scanned_files += 1;
-
-            let rel_native = match path.strip_prefix(root_dir) {
-                Ok(r) => r.to_string_lossy().into_owned(),
-                Err(err) => {
-                    report.errors.push(format!("{}: {err}", path.display()));
-                    continue;
+            match self.ingest_single_file(rule, path).await {
+                Ok(SingleFileOutcome::Ignored) => {}
+                Ok(SingleFileOutcome::SkippedUnchanged) => report.skipped_unchanged += 1,
+                Ok(SingleFileOutcome::Added { queued_jobs, .. }) => {
+                    report.added += 1;
+                    report.queued_jobs += queued_jobs;
                 }
-            };
-            let rel_path = match normalize_rel_path(&rel_native) {
-                Ok(p) => p,
-                Err(err) => {
-                    report.errors.push(format!("{}: {err}", path.display()));
-                    continue;
+                Ok(SingleFileOutcome::Updated { queued_jobs, .. }) => {
+                    report.updated += 1;
+                    report.queued_jobs += queued_jobs;
                 }
-            };
-
-            let file_size = match entry.metadata() {
-                Ok(m) => m.len() as i64,
-                Err(err) => {
-                    report.errors.push(format!("{}: {err}", path.display()));
-                    continue;
-                }
-            };
-
-            let hash_path = path.to_path_buf();
-            let content_hash = match tokio::task::spawn_blocking(move || hash_file_blake3(&hash_path))
-                .await
-            {
-                Ok(Ok(h)) => h,
-                Ok(Err(err)) => {
-                    report.errors.push(format!("hash {}: {err}", path.display()));
-                    continue;
-                }
-                Err(err) => {
-                    report.errors.push(format!("hash task {}: {err}", path.display()));
-                    continue;
-                }
-            };
-
-            let existing = self.metadata.get_asset_by_path(&self.node_id, &rel_path).await?;
-            if let Some(ref ex) = existing
-                && ex.content_hash == content_hash
-                && ex.file_size == file_size
-            {
-                report.skipped_unchanged += 1;
-                continue;
-            }
-
-            let now = now_unix_ms();
-            let mut asset = match existing {
-                Some(mut ex) => {
-                    ex.content_hash = content_hash;
-                    ex.file_size = file_size;
-                    ex.modality = modality;
-                    ex.ext = ext;
-                    ex.sync_rev += 1;
-                    ex.indexed_at = Some(now);
-                    ex
-                }
-                None => Asset {
-                    id: new_uuid_v7(),
-                    owner_id: self.owner_id.clone(),
-                    node_id: self.node_id.clone(),
-                    space_id: rule.default_space_id.clone(),
-                    visibility: rule.default_visibility,
-                    license: rule.default_license,
-                    rel_path: rel_path.clone(),
-                    content_hash,
-                    modality,
-                    ext,
-                    file_size,
-                    width: None,
-                    height: None,
-                    aspect_ratio: None,
-                    duration_ms: None,
-                    fps: None,
-                    dominant_colors: Vec::new(),
-                    extra_meta: None,
-                    ai_summary: None,
-                    tags: Vec::new(),
-                    rating: 0,
-                    sync_rev: 1,
-                    created_at: now,
-                    indexed_at: Some(now),
-                },
-            };
-
-            // Fast modality-specific metadata extraction during ingest
-            match modality {
-                Modality::Image => {
-                    let p = path.to_path_buf();
-                    match tokio::task::spawn_blocking(move || extract_image_metadata(&p)).await {
-                        Ok(Ok(meta)) => {
-                            asset.width = Some(meta.width);
-                            asset.height = Some(meta.height);
-                            asset.aspect_ratio = Some(meta.aspect_ratio);
-                            asset.dominant_colors = meta.dominant_colors.clone();
-                            if asset.ai_summary.is_none() {
-                                asset.ai_summary = meta.extracted_prompt_text.clone();
-                            }
-                            asset.extra_meta = meta.to_extra_meta();
-                        }
-                        Ok(Err(err)) => debug!(path = %path.display(), "image metadata skipped: {err}"),
-                        Err(err) => warn!("image metadata task failed: {err}"),
-                    }
-                }
-                Modality::Video => {
-                    if let Some(ref vp) = self.video_pipeline {
-                        match vp.probe(path).await {
-                            Ok(info) => {
-                                asset.width = info.width;
-                                asset.height = info.height;
-                                asset.aspect_ratio = info.aspect_ratio;
-                                asset.duration_ms = info.duration_ms;
-                                asset.fps = info.fps;
-                                asset.extra_meta = serde_json::to_value(&info).ok();
-                            }
-                            Err(err) => debug!(path = %path.display(), "ffprobe skipped: {err}"),
-                        }
-                    }
-                }
-                Modality::Model3d => {
-                    let p = path.to_path_buf();
-                    match tokio::task::spawn_blocking(move || inspect_model3d_metadata(&p)).await {
-                        Ok(Ok(meta)) => {
-                            asset.extra_meta = serde_json::to_value(&meta).ok();
-                        }
-                        Ok(Err(err)) => debug!(path = %path.display(), "3D metadata skipped: {err}"),
-                        Err(err) => warn!("3D metadata task failed: {err}"),
-                    }
-                }
-                Modality::Audio => {
-                    if let Some(ref vp) = self.video_pipeline
-                        && let Ok(info) = vp.probe(path).await
-                    {
-                        asset.duration_ms = info.duration_ms;
-                    }
-                }
-            }
-
-            let is_update = asset.sync_rev > 1;
-            self.metadata.upsert_asset(&asset).await?;
-            if is_update {
-                report.updated += 1;
-            } else {
-                report.added += 1;
-            }
-
-            // Enqueue downstream asynchronous jobs
-            let next_jobs: &[JobType] = match modality {
-                Modality::Image => &[JobType::EmbedSiglip],
-                Modality::Video => &[JobType::VideoShots],
-                Modality::Model3d => &[JobType::Views3d],
-                Modality::Audio => &[],
-            };
-
-            for &jt in next_jobs {
-                let priority = match jt {
-                    JobType::EmbedSiglip => 10,
-                    JobType::VideoShots | JobType::Views3d => 5,
-                    _ => 0,
-                };
-                self.jobs
-                    .enqueue_job(&NewJob {
-                        asset_id: Some(asset.id.clone()),
-                        job_type: jt,
-                        priority,
-                        max_attempts: 3,
-                        payload: None,
-                    })
-                    .await?;
-                report.queued_jobs += 1;
+                Err(err) => report.errors.push(format!("{}: {err}", path.display())),
             }
         }
 

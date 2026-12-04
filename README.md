@@ -8,13 +8,15 @@ Atujii v2 专为 **AI 视频生成 Agent**（Claude / Cursor / Antigravity / Ope
 
 ---
 
-## 核心特性（Phase 1 已就绪）
+## 核心特性（Phase 1 + Phase 2 已就绪）
 
 - **纯跨平台 Rust Workspace**：同一套代码同时支持 **Windows GPU 算力主机**、**macOS Apple Silicon** 与 **Linux `amd64/arm64` NAS Docker**；所有入库相对路径统一规范化为 POSIX `/` 格式。
-- **本地纯免费优先**：内嵌静态编译 `sqlite-vec` + SQLite WAL/FTS5（支持中英文混合精确短语检索）+ 本地 **SigLIP 2 NaFlex ONNX**（`ort` 动态加载，Windows 自动优先 `CUDA → DirectML → CPU`，无 PyTorch 依赖）。可选 Gemini API 兜底默认严格关闭。
+- **7×24 实时监听自动入库（`notify`）**：自动感知目录新增/修改/删除事件（Windows `ReadDirectoryChangesW` / macOS `FSEvents` / Linux `inotify`），防抖后自动 BLAKE3 增量入库或级联清理索引。
+- **本地纯免费优先 + 可插拔深度视频理解**：内嵌静态编译 `sqlite-vec` + SQLite WAL/FTS5（中英文混合精确短语检索）+ 本地 **SigLIP 2 NaFlex ONNX**（`ort` 动态加载，Windows 自动优先 `CUDA → DirectML → CPU`，无 PyTorch 依赖）。按需可启用 **VLM 镜头描述**（本地 Ollama / Qwen-VL / vLLM / Gemini）与 **ASR 语音字幕时间码对齐**（`whisper.cpp` / `faster-whisper` / OpenAI Whisper），均默认关闭。
+- **多设备零拷贝互通 & HTTP 206 流媒体**：支持按 `client_id`/`client_os` 解析 SMB 零拷贝路径（如 `Z:\NAS\...` 或 `/Volumes/NAS/...`），并提供无内存缓冲的 HTTP `206 Partial Content` 字节范围代理流与可选 `blender-worker`（`.blend` 骨骼/动画深度解析 + Normal 通道渲染）。
 - **Day 1 多人中心化预埋**：数据库首日内置 `nodes`、`spaces`、`assets`（UUIDv7 + BLAKE3 + `owner_id`/`space_id`/`visibility`/`license`/`sync_rev`）、`video_shots`、`model_views`、`asset_lineage`、`jobs` 与 `fts_assets`；`VectorStore` Trait 强制校验 `embedding_model_id`（默认锁定 `siglip2-base-patch16-naflex-v1` / 768 维），未来无缝对接云端 Qdrant + `atujii-registry`。
-- **8 大 Agent-First MCP 工具**（官方 `rmcp` 同时支持 Streamable HTTP `/mcp` 与 `stdio`）：
-  `search_assets`、`search_similar`、`get_asset_detail`、`inspect_video_frames`、`inspect_3d_views`、`extract_frame`、`extract_clip`、`render_3d_pass`。
+- **9 大 Agent-First MCP 工具**（官方 `rmcp` 同时支持 Streamable HTTP `/mcp` 与 `stdio`）：
+  `search_assets`、`search_similar`、`get_asset_detail`、`inspect_video_frames`、`inspect_3d_views`、`extract_frame`、`extract_clip`、`render_3d_pass`、`ingest_generated`。
 
 ---
 
@@ -73,6 +75,8 @@ cargo run --release -p atujii-node -- serve
 常用接口：
 - `GET /health`：健康检查（含 `sqlite-vec` 版本与 SigLIP 2 就绪状态）
 - `GET /api/v1/node`：本机节点能力与监听目录
+- `GET /api/v1/assets/{id}/paths?client_id=&client_os=`：多设备 SMB 零拷贝路径映射 + HTTP 206 流地址
+- `GET /api/v1/assets/{id}/stream`：HTTP `206 Partial Content` 字节范围代理流（适合远程/跨网视频拖动播放）
 - `POST /api/v1/scan`：触发增量扫描
 - `GET /api/v1/jobs`：查看持久化异步任务队列状态
 - `GET /files/cache/{*path}`：交付抽取的原帧 PNG、Contact Sheet、参考切片与 3D 控制图

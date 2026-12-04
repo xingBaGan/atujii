@@ -26,7 +26,7 @@ atujii-mcp = { path = "crates/atujii-mcp" }
 
 # Async & web
 tokio = { version = "1.45", features = ["full"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
 async-trait = "0.1.89"
 axum = "0.8.9"
 tower = "0.5"
@@ -58,14 +58,15 @@ anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
-# Media, 3D & AI (Step 2)
+# Media, 3D & AI (Step 2 + Phase 2)
 walkdir = "2.5"
+notify = "8.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
 png = "0.18"
 gltf = { version = "1.4", default-features = false, features = ["names", "utils"] }
 ort = { version = "2.0.0-rc.13", default-features = false, features = ["std", "tracing", "load-dynamic", "api-22", "cuda", "directml", "coreml"] }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 base64 = "0.22"
 
 # Testing

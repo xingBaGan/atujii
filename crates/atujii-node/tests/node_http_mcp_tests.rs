@@ -5,7 +5,8 @@ use std::process::Command;
 use std::sync::Arc;
 
 use atujii_ai::{
-    DeterministicTestEmbeddingProvider, EmbeddingProvider, GeminiFallbackProvider, VlmProvider,
+    AsrProvider, DeterministicTestEmbeddingProvider, EmbeddingProvider, GeminiFallbackProvider,
+    OpenAiCompatibleAsrProvider, VlmProvider,
 };
 use atujii_core::{MetadataStore, SqliteDatabase, VectorStore};
 use atujii_indexer::{
@@ -14,8 +15,8 @@ use atujii_indexer::{
 use atujii_node::server::{HealthResponse, bootstrap_node_state, build_router};
 use atujii_node::worker::JobWorker;
 use atujii_proto::{
-    DEFAULT_EMBEDDING_MODEL_ID, DEFAULT_SPACE_ID, GeminiFallbackConfig, License, NodeConfig,
-    RootPathRule, ToolsConfig, Visibility,
+    AsrConfig, DEFAULT_EMBEDDING_MODEL_ID, DEFAULT_SPACE_ID, GeminiFallbackConfig, License,
+    NodeConfig, PathMapping, ResolvedAssetPaths, RootPathRule, ToolsConfig, Visibility,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -110,6 +111,18 @@ async fn live_axum_server_bearer_auth_worker_and_streamable_http_mcp_work_end_to
         default_visibility: Visibility::Private,
         default_license: License::Private,
     }];
+    cfg.storage.path_mappings = vec![
+        PathMapping {
+            client_id: "win-gpu".to_string(),
+            os: "windows".to_string(),
+            mount_prefix: r"Z:\NAS_Media".to_string(),
+        },
+        PathMapping {
+            client_id: "macbook".to_string(),
+            os: "macos".to_string(),
+            mount_prefix: "/Volumes/NAS_Media".to_string(),
+        },
+    ];
     let cfg = Arc::new(cfg);
 
     let db = Arc::new(SqliteDatabase::connect_file(&db_path).await.unwrap());
@@ -122,6 +135,7 @@ async fn live_axum_server_bearer_auth_worker_and_streamable_http_mcp_work_end_to
         Arc::new(DeterministicTestEmbeddingProvider::default());
     let vlm: Arc<dyn VlmProvider> =
         Arc::new(GeminiFallbackProvider::new(GeminiFallbackConfig::default()));
+    let asr: Arc<dyn AsrProvider> = Arc::new(OpenAiCompatibleAsrProvider::new(AsrConfig::default()));
 
     // Bind ephemeral TCP port
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -191,8 +205,10 @@ async fn live_axum_server_bearer_auth_worker_and_streamable_http_mcp_work_end_to
         model3d_pipeline,
         embedder,
         vlm,
+        asr,
         has_ffmpeg,
         has_f3d: tools.f3d.is_some(),
+        has_blender: false,
     };
     let mut drained = 0usize;
     while worker.process_one_job().await.unwrap() {
@@ -251,7 +267,7 @@ async fn live_axum_server_bearer_auth_worker_and_streamable_http_mcp_work_end_to
         .unwrap();
     assert!(notif_res.status().is_success());
 
-    // Call tools/list and verify all 8 Phase-1 tools are registered over HTTP MCP
+    // Call tools/list and verify all 9 Phase-1 + Phase-2 tools are registered over HTTP MCP
     let list_res = client
         .post(format!("{base_url}/mcp"))
         .bearer_auth(token)
@@ -268,7 +284,7 @@ async fn live_axum_server_bearer_auth_worker_and_streamable_http_mcp_work_end_to
         .unwrap();
     let list_json = parse_mcp_response_body(&list_res.text().await.unwrap());
     let tool_list = list_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tool_list.len(), 8);
+    assert_eq!(tool_list.len(), 9);
 
     // Call `search_assets` over Streamable HTTP MCP for our ComfyUI PNG
     let search_res = client
@@ -345,7 +361,102 @@ async fn live_axum_server_bearer_auth_worker_and_streamable_http_mcp_work_end_to
         assert!(png_bytes.starts_with(b"\x89PNG"));
     }
 
-    // 6. Path traversal against `/files/cache` must be rejected
+    // 6. Phase 2: Multi-device zero-copy SMB path resolution + HTTP 206 Partial Content streaming
+    let hero_asset = db
+        .get_asset_by_path("node-live-e2e", "hero_ref.png")
+        .await
+        .unwrap()
+        .unwrap();
+    let resolved: ResolvedAssetPaths = client
+        .get(format!(
+            "{base_url}/api/v1/assets/{}/paths?client_id=win-gpu",
+            hero_asset.id
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved.mapped_local_path.as_deref(),
+        Some(r"Z:\NAS_Media\hero_ref.png")
+    );
+    let stream_url = resolved.stream_url.as_deref().expect("stream_url present");
+
+    // HTTP 206 Partial Content byte range request
+    let range_resp = client
+        .get(stream_url)
+        .bearer_auth(token)
+        .header("Range", "bytes=0-15")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_resp.headers().get("accept-ranges").unwrap().to_str().unwrap(),
+        "bytes"
+    );
+    assert!(
+        range_resp
+            .headers()
+            .get("content-range")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("bytes 0-15/")
+    );
+    let slice = range_resp.bytes().await.unwrap();
+    assert_eq!(slice.len(), 16);
+    assert!(slice.starts_with(b"\x89PNG"));
+
+    // Out-of-bounds range returns 416 Range Not Satisfiable
+    let bad_range = client
+        .get(stream_url)
+        .bearer_auth(token)
+        .header("Range", "bytes=99999999-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_range.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // 7. Phase 2: Closed-loop `ingest_generated` MCP tool records asset_lineage
+    let external_gen_path = work_dir.path().join("i2v_generated.png");
+    write_comfy_png(&external_gen_path);
+    let ingest_res = client
+        .post(format!("{base_url}/mcp"))
+        .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
+        .header("mcp-session-id", &session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "ingest_generated",
+                "arguments": {
+                    "file_path": external_gen_path.to_string_lossy(),
+                    "source_asset_id": hero_asset.id,
+                    "role": "first_frame",
+                    "prompt": "cyberpunk rain turnaround"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let ingest_json = parse_mcp_response_body(&ingest_res.text().await.unwrap());
+    let output_asset_id = ingest_json["result"]["structuredContent"]["output_asset_id"]
+        .as_str()
+        .expect("output_asset_id returned");
+    let detail = db.get_asset_detail(output_asset_id).await.unwrap().unwrap();
+    assert_eq!(detail.upstream_lineage.len(), 1);
+    assert_eq!(detail.upstream_lineage[0].source_asset_id, hero_asset.id);
+
+    // 8. Path traversal against `/files/cache` must be rejected
     let traversal = client
         .get(format!("{base_url}/files/cache/../../etc/passwd"))
         .bearer_auth(token)

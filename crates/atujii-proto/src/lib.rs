@@ -5,8 +5,8 @@ pub mod mcp;
 pub mod path;
 
 pub use config::{
-    AiConfig, ExecutionProviderPreference, GeminiFallbackConfig, NodeConfig, NodeSection,
-    RegistryConfig, StorageConfig, ToolsConfig,
+    AiConfig, AsrConfig, ExecutionProviderPreference, GeminiFallbackConfig, NodeConfig,
+    NodeSection, RegistryConfig, StorageConfig, ToolsConfig, VlmConfig, VlmProviderKind,
 };
 pub use contract::{
     ATUJII_PROTOCOL_VERSION, DEFAULT_EMBEDDING_DIM, DEFAULT_EMBEDDING_MODEL_ID,
@@ -24,7 +24,7 @@ pub use mcp::{
     GetAssetDetailResponse, IngestGeneratedRequest, IngestGeneratedResponse,
     Inspect3dViewsRequest, Inspect3dViewsResponse, InspectVideoFramesRequest,
     InspectVideoFramesResponse, Render3dPassRequest, Render3dPassResponse, RenderPass,
-    SearchAssetsRequest, SearchAssetsResponse, SearchScope, SearchSimilarRequest,
-    SearchSimilarResponse, TimelineClipSpec,
+    ResolvedAssetPaths, SearchAssetsRequest, SearchAssetsResponse, SearchScope,
+    SearchSimilarRequest, SearchSimilarResponse, TimelineClipSpec,
 };
-pub use path::{PathNormError, join_posix_to_os, normalize_rel_path};
+pub use path::{PathNormError, join_posix_to_os, normalize_rel_path, resolve_mapped_path};

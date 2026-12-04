@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use atujii_ai::{
-    EmbeddingProvider, GeminiFallbackProvider, Siglip2OnnxProvider, VlmProvider,
-    resolve_execution_provider,
+    AsrProvider, EmbeddingProvider, OpenAiCompatibleAsrProvider, Siglip2OnnxProvider,
+    build_vlm_provider, resolve_execution_provider,
 };
 use atujii_core::SqliteDatabase;
 use atujii_indexer::{
-    F3dModelPipeline, FfmpegVideoPipeline, IncrementalScanner, Model3dPipeline, VideoPipeline,
-    discover_tools,
+    BlenderWorker, FfmpegVideoPipeline, HybridModel3dPipeline, IncrementalScanner, Model3dPipeline,
+    VideoPipeline, discover_tools, run_root_watcher,
 };
 use atujii_mcp::McpContext;
 use atujii_node::server::{bootstrap_node_state, build_router};
@@ -38,7 +38,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Start the HTTP + Streamable HTTP MCP edge node server + background job worker
+    /// Start the HTTP + Streamable HTTP MCP edge node server + 7x24 watcher + background job worker
     Serve {
         /// Optional bind address override (e.g. 127.0.0.1:8787 or 0.0.0.0:8787)
         #[arg(long)]
@@ -55,7 +55,7 @@ enum Command {
         #[arg(long)]
         process_jobs: bool,
     },
-    /// Inspect local toolchain (ffmpeg, ffprobe, f3d, blender), SQLite/sqlite-vec, and SigLIP 2 ONNX readiness
+    /// Inspect local toolchain (ffmpeg, ffprobe, f3d, blender), SQLite/sqlite-vec, VLM/ASR, and SigLIP 2 ONNX readiness
     Doctor,
     /// Write a starter config.toml file
     InitConfig {
@@ -108,6 +108,10 @@ async fn main() -> Result<()> {
             let tools = discover_tools(&cfg.tools);
             let backend = resolve_execution_provider(cfg.ai.execution_provider);
             let embedder = Siglip2OnnxProvider::from_config(&cfg.ai);
+            let vlm = build_vlm_provider(&cfg.ai);
+            let asr = OpenAiCompatibleAsrProvider::new(cfg.ai.asr.clone());
+            let blender_worker =
+                BlenderWorker::from_tools(&tools, cfg.tools.blender_worker_script.as_deref());
             let mem_db = SqliteDatabase::connect_in_memory().await?;
             let vec_ver = mem_db.sqlite_vec_version().await?;
 
@@ -132,12 +136,22 @@ async fn main() -> Result<()> {
                 }
             );
             println!(
-                "  Gemini fallback   : {}",
-                if cfg.ai.gemini.enabled {
-                    "ENABLED"
+                "  VLM captioner     : {} ({})",
+                vlm.provider_name(),
+                if vlm.is_enabled() { "enabled" } else { "disabled (default)" }
+            );
+            println!(
+                "  ASR alignment     : {}",
+                if asr.is_enabled() {
+                    format!("enabled ({})", cfg.ai.asr.endpoint)
                 } else {
-                    "disabled (default)"
+                    "disabled (default)".into()
                 }
+            );
+            println!(
+                "  7x24 FS watcher   : {} (debounce {}ms)",
+                if cfg.storage.watch_enabled { "enabled" } else { "disabled" },
+                cfg.storage.watch_debounce_ms
             );
             println!(
                 "  ffmpeg            : {}",
@@ -164,12 +178,13 @@ async fn main() -> Result<()> {
                     .unwrap_or_else(|| "MISSING".into())
             );
             println!(
-                "  blender (optional): {}",
+                "  blender (optional): {} (worker ready: {})",
                 tools
                     .blender
                     .as_ref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "not installed".into())
+                    .unwrap_or_else(|| "not installed".into()),
+                blender_worker.is_available()
             );
             Ok(())
         }
@@ -192,15 +207,17 @@ async fn main() -> Result<()> {
             let node = bootstrap_node_state(&db, &cfg, &tools, &extra_roots).await?;
             let video_pipeline: Arc<dyn VideoPipeline> =
                 Arc::new(FfmpegVideoPipeline::from_tools(&tools));
-            let model3d_pipeline: Arc<dyn Model3dPipeline> =
-                Arc::new(F3dModelPipeline::from_tools(&tools));
+            let hybrid_3d =
+                HybridModel3dPipeline::from_tools(&tools, cfg.tools.blender_worker_script.as_deref());
+            let has_blender = hybrid_3d.blender_worker().is_available();
             let scanner = IncrementalScanner::new(
                 node.id.clone(),
                 node.owner_id.clone(),
                 db.clone(),
                 db.clone(),
                 Some(video_pipeline.clone()),
-            );
+            )
+            .with_blender_worker(hybrid_3d.blender_worker().clone());
 
             if node.root_paths.is_empty() {
                 println!(
@@ -227,8 +244,10 @@ async fn main() -> Result<()> {
             if process_jobs {
                 let embedder: Arc<dyn EmbeddingProvider> =
                     Arc::new(Siglip2OnnxProvider::from_config(&cfg.ai));
-                let vlm: Arc<dyn VlmProvider> =
-                    Arc::new(GeminiFallbackProvider::new(cfg.ai.gemini.clone()));
+                let vlm = build_vlm_provider(&cfg.ai);
+                let asr: Arc<dyn AsrProvider> =
+                    Arc::new(OpenAiCompatibleAsrProvider::new(cfg.ai.asr.clone()));
+                let model3d_pipeline: Arc<dyn Model3dPipeline> = Arc::new(hybrid_3d);
                 let worker = JobWorker {
                     cache_dir: PathBuf::from(&cfg.storage.cache_dir),
                     metadata: db.clone(),
@@ -238,8 +257,10 @@ async fn main() -> Result<()> {
                     model3d_pipeline,
                     embedder,
                     vlm,
+                    asr,
                     has_ffmpeg: tools.ffmpeg.is_some() && tools.ffprobe.is_some(),
                     has_f3d: tools.f3d.is_some(),
+                    has_blender,
                 };
                 let mut processed = 0usize;
                 while worker.process_one_job().await? {
@@ -255,6 +276,9 @@ async fn main() -> Result<()> {
             let tools = discover_tools(&cfg.tools);
             let db = Arc::new(SqliteDatabase::connect_file(&cfg.storage.db_path).await?);
             let node = bootstrap_node_state(&db, &cfg, &tools, &[]).await?;
+            let model3d_pipeline: Arc<dyn Model3dPipeline> = Arc::new(
+                HybridModel3dPipeline::from_tools(&tools, cfg.tools.blender_worker_script.as_deref()),
+            );
 
             let ctx = McpContext {
                 node_id: node.id,
@@ -265,7 +289,7 @@ async fn main() -> Result<()> {
                 vectors: Arc::new(db.vector_store()),
                 jobs: db,
                 video_pipeline: Arc::new(FfmpegVideoPipeline::from_tools(&tools)),
-                model3d_pipeline: Arc::new(F3dModelPipeline::from_tools(&tools)),
+                model3d_pipeline,
                 embedder: Arc::new(Siglip2OnnxProvider::from_config(&cfg.ai)),
             };
             atujii_mcp::serve_stdio(ctx)
@@ -293,12 +317,17 @@ async fn main() -> Result<()> {
 
             let video_pipeline: Arc<dyn VideoPipeline> =
                 Arc::new(FfmpegVideoPipeline::from_tools(&tools));
-            let model3d_pipeline: Arc<dyn Model3dPipeline> =
-                Arc::new(F3dModelPipeline::from_tools(&tools));
+            let hybrid_3d =
+                HybridModel3dPipeline::from_tools(&tools, cfg.tools.blender_worker_script.as_deref());
+            let has_blender = hybrid_3d.blender_worker().is_available();
+            let blender_worker = hybrid_3d.blender_worker().clone();
+            let model3d_pipeline: Arc<dyn Model3dPipeline> = Arc::new(hybrid_3d);
+
             let embedder: Arc<dyn EmbeddingProvider> =
                 Arc::new(Siglip2OnnxProvider::from_config(&cfg.ai));
-            let vlm: Arc<dyn VlmProvider> =
-                Arc::new(GeminiFallbackProvider::new(cfg.ai.gemini.clone()));
+            let vlm = build_vlm_provider(&cfg.ai);
+            let asr: Arc<dyn AsrProvider> =
+                Arc::new(OpenAiCompatibleAsrProvider::new(cfg.ai.asr.clone()));
 
             let addr_str = bind.unwrap_or_else(|| cfg.node.bind_addr.clone());
             let addr: SocketAddr = addr_str
@@ -319,11 +348,38 @@ async fn main() -> Result<()> {
                 video_pipeline: video_pipeline.clone(),
                 model3d_pipeline: model3d_pipeline.clone(),
                 embedder: embedder.clone(),
-                vlm,
+                vlm: vlm.clone(),
+                asr: asr.clone(),
                 has_ffmpeg: tools.ffmpeg.is_some() && tools.ffprobe.is_some(),
                 has_f3d: tools.f3d.is_some(),
+                has_blender,
             };
             let worker_handle = tokio::spawn(worker.run_loop(shutdown.clone()));
+
+            // Spawn 7x24 real-time filesystem watcher when enabled and roots are configured
+            let watcher_handle = if cfg.storage.watch_enabled && !node.root_paths.is_empty() {
+                let scanner = Arc::new(
+                    IncrementalScanner::new(
+                        node.id.clone(),
+                        node.owner_id.clone(),
+                        db.clone(),
+                        db.clone(),
+                        Some(video_pipeline.clone()),
+                    )
+                    .with_blender_worker(blender_worker),
+                );
+                let roots = node.root_paths.clone();
+                let debounce = cfg.storage.watch_debounce_ms;
+                let watch_shutdown = shutdown.clone();
+                Some(tokio::spawn(async move {
+                    if let Err(err) = run_root_watcher(roots, scanner, debounce, watch_shutdown).await
+                    {
+                        warn!("filesystem watcher exited with error: {err}");
+                    }
+                }))
+            } else {
+                None
+            };
 
             let app = build_router(
                 cfg.clone(),
@@ -342,7 +398,10 @@ async fn main() -> Result<()> {
                 bind = %addr,
                 db = %cfg.storage.db_path,
                 embedder_ready = embedder.is_ready(),
-                "starting atujii-node (REST + /files/cache + Streamable HTTP MCP at /mcp)"
+                vlm = vlm.provider_name(),
+                asr_enabled = asr.is_enabled(),
+                watch_enabled = cfg.storage.watch_enabled,
+                "starting atujii-node (REST + HTTP 206 Range + /files/cache + Streamable HTTP MCP at /mcp)"
             );
 
             let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -357,6 +416,9 @@ async fn main() -> Result<()> {
 
             shutdown.cancel();
             let _ = worker_handle.await;
+            if let Some(wh) = watcher_handle {
+                let _ = wh.await;
+            }
             Ok(())
         }
     }

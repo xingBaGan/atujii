@@ -1,11 +1,14 @@
 pub mod bitmap_font;
+pub mod blender;
 pub mod image_meta;
 pub mod model3d;
 pub mod pipeline;
 pub mod scanner;
 pub mod tools;
 pub mod video;
+pub mod watcher;
 
+pub use blender::{BlenderWorker, HybridModel3dPipeline, parse_blender_inspect_stdout};
 pub use image_meta::{
     ImageMetadata, compute_dhash, extract_image_metadata, generate_thumbnail, hamming_distance,
 };
@@ -15,7 +18,9 @@ pub use model3d::{
 };
 pub use pipeline::{IndexerError, Model3dPipeline, VideoPipeline, VideoProbeInfo};
 pub use scanner::{
-    IncrementalScanner, ScanReport, classify_modality, hash_file_blake3, resolve_asset_local_path,
+    IncrementalScanner, ScanReport, SingleFileOutcome, classify_modality, hash_file_blake3,
+    resolve_asset_local_path,
 };
 pub use tools::{DiscoveredTools, discover_tools};
 pub use video::{FfmpegVideoPipeline, parse_grid_spec, parse_showinfo_pts_ms};
+pub use watcher::run_root_watcher;

@@ -48,6 +48,7 @@ RUN set -eux; \
 
 COPY --from=builder /src/target/release/atujii-node /usr/local/bin/atujii-node
 COPY config.example.toml /etc/atujii/config.example.toml
+COPY workers/blender-worker /opt/atujii/workers/blender-worker
 
 RUN mkdir -p /data /cache /models /media
 

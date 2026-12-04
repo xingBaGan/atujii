@@ -78,6 +78,13 @@ pub trait VideoPipeline: Send + Sync {
         transcode: bool,
         output_path: &Path,
     ) -> Result<(), IndexerError>;
+
+    /// Extracts a 16kHz mono PCM WAV track for ASR speech-to-text alignment.
+    async fn extract_audio_wav(
+        &self,
+        media_path: &Path,
+        output_wav: &Path,
+    ) -> Result<(), IndexerError>;
 }
 
 /// Phase 1 3D pipeline contract (glTF/OBJ inspection + `f3d` headless 4-view proxy & RGB/Depth/Wireframe pass rendering).

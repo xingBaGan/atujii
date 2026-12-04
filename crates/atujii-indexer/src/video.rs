@@ -481,6 +481,34 @@ impl VideoPipeline for FfmpegVideoPipeline {
         run_command_checked("ffmpeg", ffmpeg, &args).await?;
         Ok(())
     }
+
+    async fn extract_audio_wav(
+        &self,
+        media_path: &Path,
+        output_wav: &Path,
+    ) -> Result<(), IndexerError> {
+        let ffmpeg = self.require_ffmpeg()?;
+        if let Some(parent) = output_wav.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let args = vec![
+            "-hide_banner".into(),
+            "-y".into(),
+            "-i".into(),
+            media_path.to_string_lossy().into_owned(),
+            "-vn".into(),
+            "-ac".into(),
+            "1".into(),
+            "-ar".into(),
+            "16000".into(),
+            "-c:a".into(),
+            "pcm_s16le".into(),
+            output_wav.to_string_lossy().into_owned(),
+        ];
+
+        run_command_checked("ffmpeg", ffmpeg, &args).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

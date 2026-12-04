@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+use crate::domain::PathMapping;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PathNormError {
     #[error("relative path must not be empty")]
@@ -70,6 +72,48 @@ pub fn join_posix_to_os(root: &Path, posix_rel_path: &str) -> Result<PathBuf, Pa
     Ok(out)
 }
 
+/// Resolves a zero-copy client mount path (e.g. SMB `Z:\NAS\...` on Windows or `/Volumes/NAS/...`
+/// on macOS) from a node's configured `PathMapping` entries.
+///
+/// Lookup priority: exact `client_id` match first, then `client_os` match (case-insensitive).
+pub fn resolve_mapped_path(
+    mappings: &[PathMapping],
+    client_id: Option<&str>,
+    client_os: Option<&str>,
+    posix_rel_path: &str,
+) -> Result<Option<String>, PathNormError> {
+    let canonical = normalize_rel_path(posix_rel_path)?;
+
+    let matched = client_id
+        .and_then(|cid| {
+            mappings
+                .iter()
+                .find(|m| m.client_id.eq_ignore_ascii_case(cid))
+        })
+        .or_else(|| {
+            client_os.and_then(|os| mappings.iter().find(|m| m.os.eq_ignore_ascii_case(os)))
+        });
+
+    let Some(mapping) = matched else {
+        return Ok(None);
+    };
+
+    let is_windows_target = mapping.os.eq_ignore_ascii_case("windows")
+        || mapping.mount_prefix.contains('\\')
+        || (mapping.mount_prefix.len() >= 2
+            && mapping.mount_prefix.as_bytes()[0].is_ascii_alphabetic()
+            && mapping.mount_prefix.as_bytes()[1] == b':');
+
+    let prefix = mapping.mount_prefix.trim_end_matches(['/', '\\']);
+    if is_windows_target {
+        let win_prefix = prefix.replace('/', "\\");
+        let win_rel = canonical.replace('/', "\\");
+        Ok(Some(format!("{win_prefix}\\{win_rel}")))
+    } else {
+        Ok(Some(format!("{prefix}/{canonical}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +159,34 @@ mod tests {
     fn joins_posix_to_native_path() {
         let joined = join_posix_to_os(Path::new("/data/root"), "a/b/c.png").unwrap();
         assert_eq!(joined, PathBuf::from("/data/root").join("a").join("b").join("c.png"));
+    }
+
+    #[test]
+    fn resolves_smb_zero_copy_paths_across_windows_and_macos() {
+        let mappings = vec![
+            PathMapping {
+                client_id: "macbook-air".to_string(),
+                os: "macos".to_string(),
+                mount_prefix: "/Volumes/NAS_Media/".to_string(),
+            },
+            PathMapping {
+                client_id: "win-rtx4090".to_string(),
+                os: "windows".to_string(),
+                mount_prefix: r"Z:\NAS_Media\".to_string(),
+            },
+        ];
+
+        assert_eq!(
+            resolve_mapped_path(&mappings, Some("macbook-air"), None, "clips/rain.mp4").unwrap(),
+            Some("/Volumes/NAS_Media/clips/rain.mp4".to_string())
+        );
+        assert_eq!(
+            resolve_mapped_path(&mappings, None, Some("windows"), "clips/rain.mp4").unwrap(),
+            Some(r"Z:\NAS_Media\clips\rain.mp4".to_string())
+        );
+        assert_eq!(
+            resolve_mapped_path(&mappings, None, Some("linux"), "clips/rain.mp4").unwrap(),
+            None
+        );
     }
 }

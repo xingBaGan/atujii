@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use atujii_proto::GeminiFallbackConfig;
+use atujii_proto::{AiConfig, GeminiFallbackConfig, VlmConfig, VlmProviderKind};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use serde::{Deserialize, Serialize};
@@ -21,11 +23,239 @@ pub struct ShotDescription {
 #[async_trait]
 pub trait VlmProvider: Send + Sync {
     fn is_enabled(&self) -> bool;
+    fn provider_name(&self) -> &'static str;
     async fn describe_contact_sheet(
         &self,
         image_bytes: &[u8],
         prompt_hint: Option<&str>,
     ) -> Result<ShotDescription, AiError>;
+}
+
+fn detect_image_mime(image_bytes: &[u8]) -> &'static str {
+    if image_bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if image_bytes.starts_with(b"RIFF") {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    }
+}
+
+fn build_shot_prompt(prompt_hint: Option<&str>) -> String {
+    format!(
+        "Analyze this video frame or contact sheet for an AI video generation asset library. \
+         Return ONLY valid JSON with keys: \
+         {{\"caption\": string (concise Chinese+English scene description), \
+         \"camera_motion\": string|null (e.g. static, pan, tilt, dolly_in, tracking), \
+         \"shot_type\": string|null (e.g. close_up, medium, wide, aerial), \
+         \"tags\": string[]}}. {}",
+        prompt_hint.unwrap_or("")
+    )
+}
+
+/// Extracts JSON cleanly even if a local VLM wraps output in ` ```json ... ``` ` fences.
+pub fn parse_shot_description_json(raw: &str) -> Result<ShotDescription, AiError> {
+    let trimmed = raw.trim();
+    let unfenced = if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .find('\n')
+            .map(|idx| &rest[idx + 1..])
+            .unwrap_or(rest);
+        after_lang.trim_end_matches("```").trim()
+    } else {
+        trimmed
+    };
+
+    let json_slice = match (unfenced.find('{'), unfenced.rfind('}')) {
+        (Some(start), Some(end)) if end >= start => &unfenced[start..=end],
+        _ => unfenced,
+    };
+
+    serde_json::from_str::<ShotDescription>(json_slice)
+        .map_err(|e| AiError::Http(format!("failed to parse VLM ShotDescription JSON: {e}")))
+}
+
+/// Default no-op VLM provider when no VLM is configured (zero external cost).
+#[derive(Debug, Default, Clone)]
+pub struct DisabledVlmProvider;
+
+#[async_trait]
+impl VlmProvider for DisabledVlmProvider {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "disabled"
+    }
+
+    async fn describe_contact_sheet(
+        &self,
+        _image_bytes: &[u8],
+        _prompt_hint: Option<&str>,
+    ) -> Result<ShotDescription, AiError> {
+        Err(AiError::FallbackDisabled)
+    }
+}
+
+/// Local free Ollama VLM provider (`/api/chat`, e.g., `qwen2.5vl:7b`, `gemma3:12b`, `llava`).
+#[derive(Debug, Clone)]
+pub struct OllamaVlmProvider {
+    endpoint: String,
+    model: String,
+    client: reqwest::Client,
+}
+
+impl OllamaVlmProvider {
+    pub fn new(endpoint: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            model: model.into(),
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl VlmProvider for OllamaVlmProvider {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "ollama"
+    }
+
+    async fn describe_contact_sheet(
+        &self,
+        image_bytes: &[u8],
+        prompt_hint: Option<&str>,
+    ) -> Result<ShotDescription, AiError> {
+        let b64 = BASE64_STD.encode(image_bytes);
+        let url = format!("{}/api/chat", self.endpoint);
+        let body = json!({
+            "model": self.model,
+            "stream": false,
+            "format": "json",
+            "messages": [{
+                "role": "user",
+                "content": build_shot_prompt(prompt_hint),
+                "images": [b64]
+            }]
+        });
+
+        let resp = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AiError::Http(format!("Ollama request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(AiError::Http(format!("Ollama HTTP {status}: {text}")));
+        }
+
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| AiError::Http(format!("Ollama JSON decode failed: {e}")))?;
+
+        let raw = payload
+            .pointer("/message/content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AiError::Http("Ollama response missing /message/content".into()))?;
+
+        parse_shot_description_json(raw)
+    }
+}
+
+/// OpenAI-compatible multimodal VLM provider (DashScope Qwen-VL, vLLM, LM Studio, OpenRouter).
+#[derive(Debug, Clone)]
+pub struct OpenAiCompatibleVlmProvider {
+    config: VlmConfig,
+    client: reqwest::Client,
+}
+
+impl OpenAiCompatibleVlmProvider {
+    pub fn new(config: VlmConfig) -> Self {
+        Self {
+            config,
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl VlmProvider for OpenAiCompatibleVlmProvider {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    fn provider_name(&self) -> &'static str {
+        "openai_compatible"
+    }
+
+    async fn describe_contact_sheet(
+        &self,
+        image_bytes: &[u8],
+        prompt_hint: Option<&str>,
+    ) -> Result<ShotDescription, AiError> {
+        let b64 = BASE64_STD.encode(image_bytes);
+        let mime = detect_image_mime(image_bytes);
+        let data_url = format!("data:{mime};base64,{b64}");
+
+        let base = self.config.endpoint.trim_end_matches('/');
+        let url = format!("{base}/chat/completions");
+
+        let body = json!({
+            "model": self.config.model,
+            "response_format": { "type": "json_object" },
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": build_shot_prompt(prompt_hint) },
+                    { "type": "image_url", "image_url": { "url": data_url } }
+                ]
+            }]
+        });
+
+        let mut req = self.client.post(&url).json(&body);
+        if let Some(ref key_env) = self.config.api_key_env
+            && !key_env.trim().is_empty()
+        {
+            let api_key = std::env::var(key_env)
+                .map_err(|_| AiError::MissingEnvVar(key_env.clone()))?;
+            req = req.bearer_auth(api_key);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| AiError::Http(format!("OpenAI-compatible VLM request failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(AiError::Http(format!("VLM HTTP {status}: {text}")));
+        }
+
+        let payload: Value = resp
+            .json()
+            .await
+            .map_err(|e| AiError::Http(format!("VLM JSON decode failed: {e}")))?;
+
+        let raw = payload
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AiError::Http("VLM response missing /choices/0/message/content".into())
+            })?;
+
+        parse_shot_description_json(raw)
+    }
 }
 
 /// Optional Gemini API fallback provider (strictly disabled by default per local-first policy).
@@ -54,6 +284,10 @@ impl VlmProvider for GeminiFallbackProvider {
         self.config.enabled
     }
 
+    fn provider_name(&self) -> &'static str {
+        "gemini"
+    }
+
     async fn describe_contact_sheet(
         &self,
         image_bytes: &[u8],
@@ -67,23 +301,7 @@ impl VlmProvider for GeminiFallbackProvider {
             .map_err(|_| AiError::MissingEnvVar(self.config.api_key_env.clone()))?;
 
         let b64 = BASE64_STD.encode(image_bytes);
-        let mime_type = if image_bytes.starts_with(b"\x89PNG") {
-            "image/png"
-        } else if image_bytes.starts_with(b"RIFF") {
-            "image/webp"
-        } else {
-            "image/jpeg"
-        };
-
-        let instruction = format!(
-            "Analyze this video frame or contact sheet for an AI video generation asset library. \
-             Return ONLY valid JSON with keys: \
-             {{\"caption\": string (concise Chinese+English scene description), \
-             \"camera_motion\": string|null (e.g. static, pan, tilt, dolly_in, tracking), \
-             \"shot_type\": string|null (e.g. close_up, medium, wide, aerial), \
-             \"tags\": string[]}}. {}",
-            prompt_hint.unwrap_or("")
-        );
+        let mime_type = detect_image_mime(image_bytes);
 
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
@@ -93,7 +311,7 @@ impl VlmProvider for GeminiFallbackProvider {
         let body = json!({
             "contents": [{
                 "parts": [
-                    { "text": instruction },
+                    { "text": build_shot_prompt(prompt_hint) },
                     { "inline_data": { "mime_type": mime_type, "data": b64 } }
                 ]
             }],
@@ -126,8 +344,32 @@ impl VlmProvider for GeminiFallbackProvider {
             .and_then(Value::as_str)
             .ok_or_else(|| AiError::Http("Gemini response missing candidate text".into()))?;
 
-        serde_json::from_str::<ShotDescription>(raw_text)
-            .map_err(|e| AiError::Http(format!("failed to parse Gemini ShotDescription JSON: {e}")))
+        parse_shot_description_json(raw_text)
+    }
+}
+
+/// Builds the active `VlmProvider` from `AiConfig` (defaults to `DisabledVlmProvider`).
+pub fn build_vlm_provider(cfg: &AiConfig) -> Arc<dyn VlmProvider> {
+    match cfg.vlm.provider {
+        VlmProviderKind::Ollama => Arc::new(OllamaVlmProvider::new(
+            cfg.vlm.endpoint.clone(),
+            cfg.vlm.model.clone(),
+        )),
+        VlmProviderKind::OpenaiCompatible => {
+            Arc::new(OpenAiCompatibleVlmProvider::new(cfg.vlm.clone()))
+        }
+        VlmProviderKind::Gemini => {
+            let mut g = cfg.gemini.clone();
+            g.enabled = true;
+            Arc::new(GeminiFallbackProvider::new(g))
+        }
+        VlmProviderKind::Disabled => {
+            if cfg.gemini.enabled {
+                Arc::new(GeminiFallbackProvider::new(cfg.gemini.clone()))
+            } else {
+                Arc::new(DisabledVlmProvider)
+            }
+        }
     }
 }
 
@@ -143,5 +385,18 @@ mod tests {
             provider.describe_contact_sheet(b"fake", None).await,
             Err(AiError::FallbackDisabled)
         ));
+
+        let factory_default = build_vlm_provider(&AiConfig::default());
+        assert!(!factory_default.is_enabled());
+        assert_eq!(factory_default.provider_name(), "disabled");
+    }
+
+    #[test]
+    fn parses_fenced_and_raw_vlm_json() {
+        let fenced = "```json\n{\"caption\":\"雨夜街道仰拍\",\"camera_motion\":\"dolly_in\",\"shot_type\":\"wide\",\"tags\":[\"rain\",\"neon\"]}\n```";
+        let desc = parse_shot_description_json(fenced).unwrap();
+        assert_eq!(desc.caption, "雨夜街道仰拍");
+        assert_eq!(desc.camera_motion.as_deref(), Some("dolly_in"));
+        assert_eq!(desc.tags, vec!["rain", "neon"]);
     }
 }

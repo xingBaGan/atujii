@@ -19,6 +19,9 @@ bind_addr = "127.0.0.1:8787"
 db_path = "./data/atujii.db"
 # Local cache for video contact sheets, extracted frames, thumbnails, and 3D multi-view proxies
 cache_dir = "./cache"
+# 7x24 real-time filesystem watcher (Windows ReadDirectoryChangesW / macOS FSEvents / Linux inotify)
+watch_enabled = true
+watch_debounce_ms = 800
 
 # Watched asset roots (relative paths stored in DB are always normalized to POSIX `/`)
 # [[storage.watch_roots]]
@@ -39,6 +42,7 @@ cache_dir = "./cache"
 # ffprobe_path = "C:/Program Files/FFmpeg/bin/ffprobe.exe"
 # f3d_path = "C:/Program Files/F3D/bin/f3d.exe"
 # blender_path = "C:/Program Files/Blender Foundation/Blender 4.3/blender.exe"
+# blender_worker_script = "./workers/blender-worker/blender_inspect_render.py"
 
 [ai]
 # Mandatory vector model contract shared across all federated nodes
@@ -49,6 +53,22 @@ onnx_model_dir = "./models/siglip2-base-patch16-naflex-v1"
 # Execution provider preference: "auto" | "cuda" | "directml" | "coreml" | "cpu"
 # "auto" prefers CUDA -> DirectML on Windows, CoreML on macOS, CUDA on Linux, falling back to CPU.
 execution_provider = "auto"
+
+[ai.vlm]
+# Pluggable VLM shot captioner: "disabled" (default) | "ollama" | "openai_compatible" | "gemini"
+provider = "disabled"
+# Local Ollama default (`qwen2.5vl:7b`), or Qwen-VL / vLLM OpenAI-compatible base URL
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5vl:7b"
+# api_key_env = "DASHSCOPE_API_KEY"
+
+[ai.asr]
+# Optional speech-to-text transcript alignment (local whisper.cpp / faster-whisper / OpenAI Whisper API)
+enabled = false
+endpoint = "http://127.0.0.1:8080/v1"
+model = "whisper-1"
+# api_key_env = "OPENAI_API_KEY"
+# language = "zh"
 
 [ai.gemini]
 # Optional Gemini API fallback for deep shot captions / complex reasoning.

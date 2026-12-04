@@ -20,9 +20,11 @@ config.local.toml
 .env
 .env.*
 
-# OS / Editor
+# OS / Editor / Python
 .DS_Store
 Thumbs.db
 *.swp
 .idea/
 .vscode/
+__pycache__/
+*.pyc

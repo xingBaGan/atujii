@@ -4,14 +4,17 @@ use std::sync::Arc;
 
 use atujii_ai::EmbeddingProvider;
 use atujii_core::{FtsSearchQuery, JobQueue, MetadataStore, VectorStore, rrf_fuse};
-use atujii_indexer::{Model3dPipeline, VideoPipeline, resolve_asset_local_path};
+use atujii_indexer::{
+    IncrementalScanner, Model3dPipeline, SingleFileOutcome, VideoPipeline, resolve_asset_local_path,
+};
 use atujii_proto::{
-    Asset, AssetSearchHit, ExtractClipRequest, ExtractClipResponse, ExtractFrameRequest,
-    ExtractFrameResponse, GetAssetDetailRequest, GetAssetDetailResponse, Inspect3dViewsRequest,
-    Inspect3dViewsResponse, InspectVideoFramesRequest, InspectVideoFramesResponse, Modality,
-    ModelViewAngle, NodeStatus, Render3dPassRequest, Render3dPassResponse, SearchAssetsRequest,
-    SearchAssetsResponse, SearchScope, SearchSimilarRequest, SearchSimilarResponse,
-    VectorSearchFilter, VectorSearchHit, Visibility,
+    Asset, AssetLineage, AssetSearchHit, ExtractClipRequest, ExtractClipResponse,
+    ExtractFrameRequest, ExtractFrameResponse, GetAssetDetailRequest, GetAssetDetailResponse,
+    IngestGeneratedRequest, IngestGeneratedResponse, Inspect3dViewsRequest, Inspect3dViewsResponse,
+    InspectVideoFramesRequest, InspectVideoFramesResponse, Modality, ModelViewAngle, NodeStatus,
+    Render3dPassRequest, Render3dPassResponse, SearchAssetsRequest, SearchAssetsResponse,
+    SearchScope, SearchSimilarRequest, SearchSimilarResponse, VectorSearchFilter, VectorSearchHit,
+    Visibility, new_uuid_v7, now_unix_ms,
 };
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
@@ -739,6 +742,144 @@ impl AtujiiMcpServer {
             download_url: self.ctx.cache_download_url(&rel),
         })
     }
+
+    pub async fn handle_ingest_generated(
+        &self,
+        req: IngestGeneratedRequest,
+    ) -> Result<IngestGeneratedResponse, ErrorData> {
+        // Verify source asset exists before recording lineage
+        let _source = self
+            .ctx
+            .metadata
+            .get_asset(&req.source_asset_id)
+            .await
+            .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::resource_not_found(
+                    format!("source_asset_id '{}' not found", req.source_asset_id),
+                    None,
+                )
+            })?;
+
+        let src_file = PathBuf::from(&req.file_path);
+        if !src_file.is_file() {
+            return Err(ErrorData::new(
+                ErrorCode::INVALID_PARAMS,
+                format!("generated file '{}' does not exist", req.file_path),
+                None,
+            ));
+        }
+
+        let node = self
+            .ctx
+            .metadata
+            .get_node(&self.ctx.node_id)
+            .await
+            .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?
+            .ok_or_else(|| {
+                ErrorData::resource_not_found(format!("node '{}' not found", self.ctx.node_id), None)
+            })?;
+
+        let first_root = node.root_paths.first().ok_or_else(|| {
+            ErrorData::new(
+                ErrorCode::INTERNAL_ERROR,
+                "node has no configured watch_roots to store generated assets",
+                None,
+            )
+        })?;
+
+        // Use matching watch_root directly if file is already inside one; otherwise copy into `<first_root>/generated/`
+        let (target_rule, target_file) = if let Some(matching) = node.root_paths.iter().find(|r| {
+            let rp = Path::new(&r.path);
+            src_file.starts_with(rp)
+                || rp
+                    .canonicalize()
+                    .ok()
+                    .zip(src_file.canonicalize().ok())
+                    .is_some_and(|(cr, cf)| cf.starts_with(&cr))
+        }) {
+            (matching.clone(), src_file)
+        } else {
+            let gen_dir = Path::new(&first_root.path).join("generated");
+            tokio::fs::create_dir_all(&gen_dir)
+                .await
+                .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?;
+            let fname = src_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("generated.bin");
+            let dest = gen_dir.join(format!("{}_{}", new_uuid_v7(), fname));
+            tokio::fs::copy(&src_file, &dest)
+                .await
+                .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?;
+            (first_root.clone(), dest)
+        };
+
+        let scanner = IncrementalScanner::new(
+            self.ctx.node_id.clone(),
+            self.ctx.owner_id.clone(),
+            self.ctx.metadata.clone(),
+            self.ctx.jobs.clone(),
+            Some(self.ctx.video_pipeline.clone()),
+        );
+
+        let output_asset_id = match scanner
+            .ingest_single_file(&target_rule, &target_file)
+            .await
+            .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?
+        {
+            SingleFileOutcome::Added { asset_id, .. }
+            | SingleFileOutcome::Updated { asset_id, .. } => asset_id,
+            SingleFileOutcome::SkippedUnchanged => {
+                // Already indexed at this exact path; resolve its ID
+                let rel = target_file
+                    .strip_prefix(&target_rule.path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?;
+                self.ctx
+                    .metadata
+                    .get_asset_by_path(&self.ctx.node_id, &rel)
+                    .await
+                    .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?
+                    .map(|a| a.id)
+                    .ok_or_else(|| {
+                        ErrorData::new(
+                            ErrorCode::INTERNAL_ERROR,
+                            "ingested generated asset not found after scan",
+                            None,
+                        )
+                    })?
+            }
+            SingleFileOutcome::Ignored => {
+                return Err(ErrorData::new(
+                    ErrorCode::INVALID_PARAMS,
+                    format!("unsupported media extension for '{}'", target_file.display()),
+                    None,
+                ));
+            }
+        };
+
+        let lineage_id = new_uuid_v7();
+        self.ctx
+            .metadata
+            .add_lineage(&AssetLineage {
+                id: lineage_id.clone(),
+                output_asset_id: output_asset_id.clone(),
+                source_asset_id: req.source_asset_id,
+                source_timestamp_ms: req.source_timestamp_ms,
+                role: req.role,
+                prompt: req.prompt,
+                workflow_json: req.workflow_json,
+                created_at: now_unix_ms(),
+            })
+            .await
+            .map_err(|e| ErrorData::new(ErrorCode::INTERNAL_ERROR, e.to_string(), None))?;
+
+        Ok(IngestGeneratedResponse {
+            output_asset_id,
+            lineage_id,
+        })
+    }
 }
 
 #[tool_router]
@@ -830,6 +971,17 @@ impl AtujiiMcpServer {
     ) -> Result<Json<Render3dPassResponse>, ErrorData> {
         self.handle_render_3d_pass(req).await.map(Json)
     }
+
+    #[tool(
+        name = "ingest_generated",
+        description = "Ingests a newly AI-generated image or video into the asset index and records generative provenance in asset_lineage."
+    )]
+    async fn ingest_generated(
+        &self,
+        Parameters(req): Parameters<IngestGeneratedRequest>,
+    ) -> Result<Json<IngestGeneratedResponse>, ErrorData> {
+        self.handle_ingest_generated(req).await.map(Json)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -896,6 +1048,7 @@ mod tests {
                 "extract_clip",
                 "extract_frame",
                 "get_asset_detail",
+                "ingest_generated",
                 "inspect_3d_views",
                 "inspect_video_frames",
                 "render_3d_pass",

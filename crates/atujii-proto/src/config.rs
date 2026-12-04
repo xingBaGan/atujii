@@ -93,6 +93,12 @@ pub struct StorageConfig {
     pub db_path: String,
     #[serde(default = "default_cache_dir")]
     pub cache_dir: String,
+    /// Enable 7x24 real-time filesystem watcher (`notify`) on configured `watch_roots`.
+    #[serde(default = "default_true")]
+    pub watch_enabled: bool,
+    /// Debounce window in milliseconds before ingesting modified files.
+    #[serde(default = "default_watch_debounce_ms")]
+    pub watch_debounce_ms: u64,
     #[serde(default)]
     pub watch_roots: Vec<RootPathRule>,
     #[serde(default)]
@@ -104,6 +110,8 @@ impl Default for StorageConfig {
         Self {
             db_path: default_db_path(),
             cache_dir: default_cache_dir(),
+            watch_enabled: true,
+            watch_debounce_ms: default_watch_debounce_ms(),
             watch_roots: Vec::new(),
             path_mappings: Vec::new(),
         }
@@ -116,6 +124,8 @@ pub struct ToolsConfig {
     pub ffprobe_path: Option<String>,
     pub f3d_path: Option<String>,
     pub blender_path: Option<String>,
+    /// Optional path to `workers/blender-worker/blender_inspect_render.py` for `.blend` / normal pass rendering.
+    pub blender_worker_script: Option<String>,
 }
 
 /// ONNX Runtime execution provider selection (local-first, no PyTorch required).
@@ -131,6 +141,71 @@ pub enum ExecutionProviderPreference {
     Cpu,
 }
 
+/// Pluggable Vision-Language Model provider selection (disabled by default; local Ollama preferred when enabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VlmProviderKind {
+    #[default]
+    Disabled,
+    Ollama,
+    OpenaiCompatible,
+    Gemini,
+}
+
+/// Optional VLM shot captioning configuration (Ollama / Qwen-VL / vLLM / Gemini).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VlmConfig {
+    #[serde(default)]
+    pub provider: VlmProviderKind,
+    /// Base URL for Ollama (`http://127.0.0.1:11434`) or OpenAI-compatible API (`https://dashscope.aliyuncs.com/compatible-mode/v1`).
+    #[serde(default = "default_vlm_endpoint")]
+    pub endpoint: String,
+    #[serde(default = "default_vlm_model")]
+    pub model: String,
+    /// Environment variable holding API key (optional for local Ollama / vLLM).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+}
+
+impl Default for VlmConfig {
+    fn default() -> Self {
+        Self {
+            provider: VlmProviderKind::Disabled,
+            endpoint: default_vlm_endpoint(),
+            model: default_vlm_model(),
+            api_key_env: None,
+        }
+    }
+}
+
+/// Optional ASR speech-to-text configuration (whisper.cpp server / faster-whisper / OpenAI Whisper API).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AsrConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// OpenAI-compatible `/v1/audio/transcriptions` base URL (e.g. local whisper.cpp or Speaches).
+    #[serde(default = "default_asr_endpoint")]
+    pub endpoint: String,
+    #[serde(default = "default_asr_model")]
+    pub model: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+impl Default for AsrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: default_asr_endpoint(),
+            model: default_asr_model(),
+            api_key_env: None,
+            language: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AiConfig {
     #[serde(default = "default_embedding_model_id")]
@@ -144,6 +219,10 @@ pub struct AiConfig {
     #[serde(default)]
     pub execution_provider: ExecutionProviderPreference,
     #[serde(default)]
+    pub vlm: VlmConfig,
+    #[serde(default)]
+    pub asr: AsrConfig,
+    #[serde(default)]
     pub gemini: GeminiFallbackConfig,
 }
 
@@ -154,6 +233,8 @@ impl Default for AiConfig {
             onnx_model_dir: default_onnx_model_dir(),
             onnx_runtime_dylib_path: None,
             execution_provider: ExecutionProviderPreference::Auto,
+            vlm: VlmConfig::default(),
+            asr: AsrConfig::default(),
             gemini: GeminiFallbackConfig::default(),
         }
     }
@@ -234,6 +315,26 @@ fn default_gemini_model() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_watch_debounce_ms() -> u64 {
+    800
+}
+
+fn default_vlm_endpoint() -> String {
+    "http://127.0.0.1:11434".to_string()
+}
+
+fn default_vlm_model() -> String {
+    "qwen2.5vl:7b".to_string()
+}
+
+fn default_asr_endpoint() -> String {
+    "http://127.0.0.1:8080/v1".to_string()
+}
+
+fn default_asr_model() -> String {
+    "whisper-1".to_string()
 }
 
 #[cfg(test)]

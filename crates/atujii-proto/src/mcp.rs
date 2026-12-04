@@ -252,6 +252,19 @@ pub struct IngestGeneratedResponse {
     pub lineage_id: String,
 }
 
+/// Multi-device access resolution returned by `/api/v1/assets/{id}/paths`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolvedAssetPaths {
+    pub asset_id: String,
+    pub node_id: String,
+    pub rel_path: String,
+    pub node_status: NodeStatus,
+    /// Zero-copy SMB/LAN mount path mapped for the calling client OS (if configured in `path_mappings`).
+    pub mapped_local_path: Option<String>,
+    /// HTTP 206 Range-capable media streaming proxy URL on the hosting node.
+    pub stream_url: Option<String>,
+}
+
 /// 10. `export_timeline` request (Phase 5 timeline export to Jianying / FCPXML / OTIO).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TimelineClipSpec {

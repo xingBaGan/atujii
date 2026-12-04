@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use atujii_ai::{EmbeddingProvider, VlmProvider};
+use atujii_ai::{AsrProvider, EmbeddingProvider, VlmProvider, align_transcript_to_shots};
 use atujii_core::{JobQueue, MetadataStore, VectorStore};
 use atujii_indexer::{Model3dPipeline, VideoPipeline, resolve_asset_local_path};
 use atujii_proto::{
@@ -12,7 +12,8 @@ use atujii_proto::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-/// Persistent background job worker draining SQLite `jobs` (`video_shots`, `3d_views`, `embed_siglip`, optional `vlm_caption`).
+/// Persistent background job worker draining SQLite `jobs`
+/// (`video_shots`, `3d_views`, `embed_siglip`, optional `vlm_caption`, optional `asr`).
 #[derive(Clone)]
 pub struct JobWorker {
     pub cache_dir: PathBuf,
@@ -23,8 +24,10 @@ pub struct JobWorker {
     pub model3d_pipeline: Arc<dyn Model3dPipeline>,
     pub embedder: Arc<dyn EmbeddingProvider>,
     pub vlm: Arc<dyn VlmProvider>,
+    pub asr: Arc<dyn AsrProvider>,
     pub has_ffmpeg: bool,
     pub has_f3d: bool,
+    pub has_blender: bool,
 }
 
 impl JobWorker {
@@ -33,7 +36,7 @@ impl JobWorker {
         if self.has_ffmpeg {
             types.push(JobType::VideoShots);
         }
-        if self.has_f3d {
+        if self.has_f3d || self.has_blender {
             types.push(JobType::Views3d);
         }
         if self.embedder.is_ready() {
@@ -41,6 +44,9 @@ impl JobWorker {
         }
         if self.vlm.is_enabled() {
             types.push(JobType::VlmCaption);
+        }
+        if self.asr.is_enabled() && self.has_ffmpeg {
+            types.push(JobType::Asr);
         }
         types
     }
@@ -119,7 +125,6 @@ impl JobWorker {
                     .await
                     .map_err(|e| (e.to_string(), true))?;
 
-                // Queue downstream SigLIP 2 embedding for the newly extracted shot keyframes
                 let _ = self
                     .jobs
                     .enqueue_job(&NewJob {
@@ -137,6 +142,19 @@ impl JobWorker {
                         .enqueue_job(&NewJob {
                             asset_id: Some(asset.id.clone()),
                             job_type: JobType::VlmCaption,
+                            priority: 1,
+                            max_attempts: 2,
+                            payload: None,
+                        })
+                        .await;
+                }
+
+                if self.asr.is_enabled() {
+                    let _ = self
+                        .jobs
+                        .enqueue_job(&NewJob {
+                            asset_id: Some(asset.id.clone()),
+                            job_type: JobType::Asr,
                             priority: 1,
                             max_attempts: 2,
                             payload: None,
@@ -326,6 +344,54 @@ impl JobWorker {
                     .replace_video_shots(&asset.id, &shots)
                     .await
                     .map_err(|e| (e.to_string(), true))?;
+                Ok(())
+            }
+            JobType::Asr => {
+                let local_path = resolve_asset_local_path(&node, &asset.rel_path)
+                    .ok_or_else(|| (format!("source media '{}' not found", asset.rel_path), false))?;
+
+                let wav_path = self.cache_dir.join("asr").join(format!("{}.wav", asset.id));
+                self.video_pipeline
+                    .extract_audio_wav(&local_path, &wav_path)
+                    .await
+                    .map_err(|e| (e.to_string(), false))?;
+
+                let wav_bytes = tokio::fs::read(&wav_path)
+                    .await
+                    .map_err(|e| (e.to_string(), true))?;
+                let _ = tokio::fs::remove_file(&wav_path).await;
+
+                let segments = self
+                    .asr
+                    .transcribe_wav(&wav_bytes)
+                    .await
+                    .map_err(|e| (e.to_string(), true))?;
+
+                if asset.modality == Modality::Video {
+                    let mut shots = self
+                        .metadata
+                        .list_video_shots(&asset.id)
+                        .await
+                        .map_err(|e| (e.to_string(), true))?;
+                    align_transcript_to_shots(&segments, &mut shots);
+                    self.metadata
+                        .replace_video_shots(&asset.id, &shots)
+                        .await
+                        .map_err(|e| (e.to_string(), true))?;
+                } else if !segments.is_empty() {
+                    let mut updated = asset.clone();
+                    let full_text = segments
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    updated.ai_summary = Some(full_text);
+                    updated.sync_rev += 1;
+                    self.metadata
+                        .update_asset(&updated)
+                        .await
+                        .map_err(|e| (e.to_string(), true))?;
+                }
                 Ok(())
             }
             other => Err((format!("unsupported worker job_type '{other}'"), false)),

@@ -4,15 +4,18 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use atujii_core::{FtsSearchQuery, JobQueue, MetadataStore, SqliteDatabase};
 use atujii_indexer::{
-    FfmpegVideoPipeline, IncrementalScanner, VideoPipeline, discover_tools,
+    FfmpegVideoPipeline, IncrementalScanner, VideoPipeline, discover_tools, run_root_watcher,
 };
 use atujii_proto::{
     DEFAULT_OWNER_ID, DEFAULT_SPACE_ID, JobStatus, License, Modality, Node, NodeCapabilities,
     NodeKind, NodeStatus, RootPathRule, ToolsConfig, Visibility, now_unix_ms,
 };
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 fn write_comfy_png(path: &Path) {
     let file = File::create(path).unwrap();
@@ -238,4 +241,90 @@ async fn incremental_scanner_and_real_ffmpeg_pipelines_work_end_to_end() {
         let clip_probe = video_pipeline.probe(&clip_path).await.unwrap();
         assert!(clip_probe.duration_ms.unwrap_or(0) >= 1000);
     }
+}
+
+#[tokio::test]
+async fn fs_watcher_auto_ingests_and_deletes_assets_in_real_time() {
+    let root_dir = TempDir::new().unwrap();
+    let db = Arc::new(SqliteDatabase::connect_in_memory().await.unwrap());
+    let rule = RootPathRule {
+        path: root_dir.path().to_string_lossy().into_owned(),
+        default_space_id: DEFAULT_SPACE_ID.to_string(),
+        default_visibility: Visibility::Private,
+        default_license: License::Private,
+    };
+
+    db.upsert_node(&Node {
+        id: "node-watch-test".to_string(),
+        owner_id: DEFAULT_OWNER_ID.to_string(),
+        name: "Watch Test Node".to_string(),
+        kind: NodeKind::Local,
+        base_url: None,
+        root_paths: vec![rule.clone()],
+        path_mappings: Vec::new(),
+        capabilities: NodeCapabilities::default(),
+        status: NodeStatus::Online,
+        last_seen_at: Some(now_unix_ms()),
+    })
+    .await
+    .unwrap();
+
+    let scanner = Arc::new(IncrementalScanner::new(
+        "node-watch-test",
+        DEFAULT_OWNER_ID,
+        db.clone(),
+        db.clone(),
+        None,
+    ));
+
+    let shutdown = CancellationToken::new();
+    let handle = tokio::spawn(run_root_watcher(
+        vec![rule],
+        scanner,
+        150,
+        shutdown.clone(),
+    ));
+
+    // Give OS watcher a short moment to register
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // 1. Drop a brand-new ComfyUI PNG into the watched directory -> expect auto-ingest
+    let dropped = root_dir.path().join("auto_dropped.png");
+    write_comfy_png(&dropped);
+
+    let mut ingested = false;
+    for _ in 0..30 {
+        if db
+            .get_asset_by_path("node-watch-test", "auto_dropped.png")
+            .await
+            .unwrap()
+            .is_some()
+        {
+            ingested = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(ingested, "watcher did not auto-ingest dropped PNG in time");
+
+    // 2. Delete the file -> expect auto-removal from SQLite + FTS5
+    std::fs::remove_file(&dropped).unwrap();
+
+    let mut deleted = false;
+    for _ in 0..30 {
+        if db
+            .get_asset_by_path("node-watch-test", "auto_dropped.png")
+            .await
+            .unwrap()
+            .is_none()
+        {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(deleted, "watcher did not remove deleted asset in time");
+
+    shutdown.cancel();
+    let _ = handle.await;
 }

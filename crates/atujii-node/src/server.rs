@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -6,19 +7,23 @@ use atujii_ai::{EmbeddingProvider, resolve_execution_provider};
 use atujii_core::{FtsSearchQuery, JobQueue, MetadataStore, SqliteDatabase};
 use atujii_indexer::{
     DiscoveredTools, IncrementalScanner, Model3dPipeline, ScanReport, VideoPipeline,
+    resolve_asset_local_path,
 };
 use atujii_mcp::{McpContext, build_streamable_http_service};
 use atujii_proto::{
     ATUJII_PROTOCOL_VERSION, AssetSearchHit, Job, JobStatus, Node, NodeConfig, NodeStatus,
-    RootPathRule, Space, normalize_rel_path, now_unix_ms,
+    ResolvedAssetPaths, RootPathRule, Space, normalize_rel_path, now_unix_ms, resolve_mapped_path,
 };
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone)]
@@ -26,6 +31,7 @@ pub struct AppState {
     pub config: Arc<NodeConfig>,
     pub db: Arc<SqliteDatabase>,
     pub cache_dir: PathBuf,
+    pub public_base_url: Option<String>,
     pub video_pipeline: Arc<dyn VideoPipeline>,
     pub sqlite_vec_version: String,
     pub embedder_ready: bool,
@@ -55,6 +61,12 @@ struct JobsQueryParams {
     status: Option<String>,
     #[serde(default = "default_jobs_limit")]
     limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolvePathsQuery {
+    client_id: Option<String>,
+    client_os: Option<String>,
 }
 
 fn default_limit() -> usize {
@@ -105,7 +117,7 @@ pub async fn bootstrap_node_state(
     Ok(node)
 }
 
-/// Builds the complete Axum router (REST API + `/files/cache` + Streamable HTTP `/mcp` + optional Bearer Auth).
+/// Builds the complete Axum router (REST API + HTTP 206 Range stream + SMB paths + `/files/cache` + Streamable HTTP `/mcp`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_router(
     config: Arc<NodeConfig>,
@@ -121,7 +133,7 @@ pub fn build_router(
         node_id: config.node.id.clone(),
         owner_id: config.node.owner_id.clone(),
         cache_dir: cache_dir.clone(),
-        public_base_url,
+        public_base_url: public_base_url.clone(),
         metadata: db.clone(),
         vectors: Arc::new(db.vector_store()),
         jobs: db.clone(),
@@ -135,6 +147,7 @@ pub fn build_router(
         config: config.clone(),
         db,
         cache_dir,
+        public_base_url,
         video_pipeline,
         sqlite_vec_version,
         embedder_ready: embedder.is_ready(),
@@ -144,6 +157,8 @@ pub fn build_router(
         .route("/health", get(health_handler))
         .route("/api/v1/node", get(node_info_handler))
         .route("/api/v1/assets/search", get(rest_search_handler))
+        .route("/api/v1/assets/{id}/paths", get(resolve_asset_paths_handler))
+        .route("/api/v1/assets/{id}/stream", get(stream_asset_range_handler))
         .route("/api/v1/jobs", get(list_jobs_handler))
         .route("/api/v1/scan", post(trigger_scan_handler))
         .route("/files/cache/{*path}", get(serve_cache_file_handler))
@@ -246,6 +261,181 @@ async fn rest_search_handler(
     Ok(Json(items))
 }
 
+/// Resolves zero-copy SMB mount paths (`path_mappings`) + HTTP 206 streaming URL for an asset.
+async fn resolve_asset_paths_handler(
+    State(state): State<AppState>,
+    AxumPath(asset_id): AxumPath<String>,
+    Query(query): Query<ResolvePathsQuery>,
+) -> Result<Json<ResolvedAssetPaths>, (StatusCode, String)> {
+    let asset = state
+        .db
+        .get_asset(&asset_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("asset '{asset_id}' not found")))?;
+
+    let node = state
+        .db
+        .get_node(&asset.node_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("node '{}' not found", asset.node_id),
+            )
+        })?;
+
+    let mapped_local_path = resolve_mapped_path(
+        &node.path_mappings,
+        query.client_id.as_deref(),
+        query.client_os.as_deref(),
+        &asset.rel_path,
+    )
+    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let stream_url = state
+        .public_base_url
+        .as_deref()
+        .map(|base| format!("{}/api/v1/assets/{}/stream", base.trim_end_matches('/'), asset.id));
+
+    Ok(Json(ResolvedAssetPaths {
+        asset_id: asset.id,
+        node_id: asset.node_id,
+        rel_path: asset.rel_path,
+        node_status: node.status,
+        mapped_local_path,
+        stream_url,
+    }))
+}
+
+/// Parses a single RFC 9110 `Range: bytes=...` header into inclusive `(start, end)` bounds.
+pub fn parse_byte_range(header_val: &str, file_len: u64) -> Option<(u64, u64)> {
+    if file_len == 0 {
+        return None;
+    }
+    let spec = header_val.trim().strip_prefix("bytes=")?;
+    // Support single range (if multi-range requested, serve the first range)
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+
+    if start_s.is_empty() {
+        // Suffix range: `bytes=-500` -> last 500 bytes
+        let suffix: u64 = end_s.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = file_len.saturating_sub(suffix);
+        return Some((start, file_len - 1));
+    }
+
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= file_len {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        file_len - 1
+    } else {
+        end_s.trim().parse::<u64>().ok()?.min(file_len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "glb" => "model/gltf-binary",
+        "gltf" => "model/gltf+json",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Zero-copy streaming HTTP `206 Partial Content` Range media proxy for remote / LAN video playback.
+async fn stream_asset_range_handler(
+    State(state): State<AppState>,
+    AxumPath(asset_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(Some(asset)) = state.db.get_asset(&asset_id).await else {
+        return (StatusCode::NOT_FOUND, "asset not found").into_response();
+    };
+    let Ok(Some(node)) = state.db.get_node(&asset.node_id).await else {
+        return (StatusCode::NOT_FOUND, "hosting node not found").into_response();
+    };
+    let Some(local_path) = resolve_asset_local_path(&node, &asset.rel_path) else {
+        return (StatusCode::NOT_FOUND, "backing media file not found on node").into_response();
+    };
+
+    let Ok(mut file) = tokio::fs::File::open(&local_path).await else {
+        return (StatusCode::NOT_FOUND, "unable to open backing media file").into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "unable to stat file").into_response();
+    };
+    let file_len = meta.len();
+    let content_type = mime_for_path(&local_path);
+
+    if let Some(range_hdr) = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let Some((start, end)) = parse_byte_range(range_hdr, file_len) else {
+            let mut resp =
+                (StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable").into_response();
+            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{file_len}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, hv);
+            }
+            return resp;
+        };
+
+        let chunk_len = end - start + 1;
+        if file.seek(SeekFrom::Start(start)).await.is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "file seek failed").into_response();
+        }
+        let limited = file.take(chunk_len);
+        let stream = ReaderStream::new(limited);
+
+        return Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, chunk_len.to_string())
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{file_len}"),
+            )
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let stream = ReaderStream::new(file);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, file_len.to_string())
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn list_jobs_handler(
     State(state): State<AppState>,
     Query(params): Query<JobsQueryParams>,
@@ -301,12 +491,21 @@ async fn serve_cache_file_handler(
     let Ok(bytes) = tokio::fs::read(&full).await else {
         return (StatusCode::NOT_FOUND, "cached file not found").into_response();
     };
-    let content_type = match full.extension().and_then(|e| e.to_str()) {
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("mp4") => "video/mp4",
-        _ => "application/octet-stream",
-    };
+    let content_type = mime_for_path(&full);
     ([(header::CONTENT_TYPE, content_type)], bytes).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rfc9110_byte_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_byte_range("bytes=-200", 1000), Some((800, 999)));
+        assert_eq!(parse_byte_range("bytes=0-9999", 1000), Some((0, 999)));
+        assert_eq!(parse_byte_range("bytes=1000-1200", 1000), None);
+        assert_eq!(parse_byte_range("bytes=500-400", 1000), None);
+    }
 }
