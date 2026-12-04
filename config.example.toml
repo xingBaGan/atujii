@@ -1,0 +1,63 @@
+# Atujii Edge Node configuration template
+# Copy to `config.toml` and adjust paths for your Windows GPU workstation or Linux/macOS NAS.
+
+[node]
+# Stable node identifier (auto-generated UUIDv7 if omitted)
+id = "node-local-primary"
+# Owner identity (default "local"; mapped to your cloud account in Phase 4)
+owner_id = "local"
+name = "Primary GPU Workstation"
+# One of: "local" | "nas" | "edge_peer"
+kind = "local"
+# HTTP + Streamable HTTP MCP listen address
+bind_addr = "127.0.0.1:8787"
+# Optional Bearer token protecting HTTP & MCP endpoints (recommended when binding 0.0.0.0)
+# bearer_token = "replace-with-strong-secret"
+
+[storage]
+# SQLite database path (WAL + FTS5 + sqlite-vec). Must remain on local disk (never SMB-shared!).
+db_path = "./data/atujii.db"
+# Local cache for video contact sheets, extracted frames, thumbnails, and 3D multi-view proxies
+cache_dir = "./cache"
+
+# Watched asset roots (relative paths stored in DB are always normalized to POSIX `/`)
+# [[storage.watch_roots]]
+# path = "D:/MediaAssets/Footage"
+# default_space_id = "personal"
+# default_visibility = "private"   # "private" | "space" | "public"
+# default_license = "private"      # "private" | "cc0" | "cc_by" | "commercial_ok"
+
+# Optional client mount mappings for zero-copy LAN/SMB access
+# [[storage.path_mappings]]
+# client_id = "macbook-air"
+# os = "macos"
+# mount_prefix = "/Volumes/MediaAssets"
+
+[tools]
+# Leave commented to auto-discover from system PATH (supports .exe on Windows)
+# ffmpeg_path = "C:/Program Files/FFmpeg/bin/ffmpeg.exe"
+# ffprobe_path = "C:/Program Files/FFmpeg/bin/ffprobe.exe"
+# f3d_path = "C:/Program Files/F3D/bin/f3d.exe"
+# blender_path = "C:/Program Files/Blender Foundation/Blender 4.3/blender.exe"
+
+[ai]
+# Mandatory vector model contract shared across all federated nodes
+embedding_model_id = "siglip2-base-patch16-naflex-v1"
+onnx_model_dir = "./models/siglip2-base-patch16-naflex-v1"
+# Execution provider preference: "auto" | "cuda" | "directml" | "coreml" | "cpu"
+# "auto" prefers CUDA -> DirectML on Windows, CoreML on macOS, CUDA on Linux, falling back to CPU.
+execution_provider = "auto"
+
+[ai.gemini]
+# Optional Gemini API fallback for deep shot captions / complex reasoning.
+# STRICTLY DISABLED by default (local-first, zero-cost policy).
+enabled = false
+api_key_env = "GEMINI_API_KEY"
+model = "gemini-2.5-flash"
+only_on_low_confidence = true
+
+[registry]
+# Phase 4 central multi-user federated index (disabled in Phase 1)
+enabled = false
+# url = "wss://registry.atujii.example/ws/edge"
+# token = ""

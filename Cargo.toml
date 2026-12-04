@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/atujii-proto",
+    "crates/atujii-core",
+    "crates/atujii-indexer",
+    "crates/atujii-ai",
+    "crates/atujii-mcp",
+    "crates/atujii-node",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+authors = ["Atujii Contributors"]
+
+[workspace.dependencies]
+# Internal crates
+atujii-proto = { path = "crates/atujii-proto" }
+atujii-core = { path = "crates/atujii-core" }
+atujii-indexer = { path = "crates/atujii-indexer" }
+atujii-ai = { path = "crates/atujii-ai" }
+atujii-mcp = { path = "crates/atujii-mcp" }
+
+# Async & web
+tokio = { version = "1.45", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1.89"
+axum = "0.8.9"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+
+# MCP
+rmcp = { version = "3.12.1", features = ["server", "macros", "schemars", "transport-io", "transport-streamable-http-server"] }
+
+# Persistence (SQLite WAL + FTS5 + sqlite-vec)
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "json"] }
+libsqlite3-sys = "0.30.1"
+sqlite-vec = "0.1.6"
+
+# Serialization, schemas & config
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+schemars = "1.2"
+toml = "0.8"
+
+# Identifiers, hashing, time
+uuid = { version = "1.16", features = ["v7", "serde"] }
+blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
+
+# CLI, logging & errors
+clap = { version = "4.5", features = ["derive", "env"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Testing
+tempfile = "3.19"

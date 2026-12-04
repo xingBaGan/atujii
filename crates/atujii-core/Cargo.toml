@@ -1,0 +1,24 @@
+[package]
+name = "atujii-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Storage traits (MetadataStore, VectorStore, JobQueue), SQLite WAL + FTS5 + sqlite-vec implementation, and hybrid search primitives"
+
+[dependencies]
+async-trait.workspace = true
+atujii-proto.workspace = true
+chrono.workspace = true
+libsqlite3-sys.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlite-vec.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

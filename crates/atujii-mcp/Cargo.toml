@@ -1,0 +1,18 @@
+[package]
+name = "atujii-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Official rmcp-based Agent-First MCP server exposing Atujii multimodal asset tools"
+
+[dependencies]
+atujii-core.workspace = true
+atujii-proto.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

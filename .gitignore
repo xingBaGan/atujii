@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# Local databases & runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+/data/
+/cache/
+/models/
+
+# Local config overrides & secrets
+config.toml
+config.local.toml
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
