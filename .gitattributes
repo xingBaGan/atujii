@@ -1,0 +1,23 @@
+# Enforce consistent cross-platform line endings across macOS, Linux, and Windows
+* text=auto eol=lf
+
+# Shell scripts must stay LF for Linux/macOS/Docker
+*.sh text eol=lf
+
+# Windows PowerShell/batch scripts
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.mp4 binary
+*.glb binary
+*.onnx binary
+*.onnx_data binary
+*.db binary

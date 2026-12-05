@@ -7,7 +7,8 @@ apps/desktop/src-tauri/gen
 apps/desktop/node_modules
 apps/desktop/dist
 
-# Local databases & runtime data
+# Local databases, logs & runtime data
+*.log
 *.db
 *.db-wal
 *.db-shm
