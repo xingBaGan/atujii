@@ -5,17 +5,17 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use atujii_ai::{
     AsrProvider, EmbeddingProvider, OpenAiCompatibleAsrProvider, Siglip2OnnxProvider,
-    build_vlm_provider, resolve_execution_provider,
+    WdOnnxTagger, build_vlm_provider, resolve_execution_provider,
 };
-use atujii_core::SqliteDatabase;
+use atujii_core::{AssetListFilter, MetadataStore, SqliteDatabase};
 use atujii_indexer::{
     BlenderWorker, FfmpegVideoPipeline, HybridModel3dPipeline, IncrementalScanner, Model3dPipeline,
-    VideoPipeline, discover_tools, run_root_watcher,
+    VideoPipeline, discover_tools, resolve_asset_local_path, run_root_watcher,
 };
 use atujii_mcp::McpContext;
 use atujii_node::server::{bootstrap_node_state, build_router};
 use atujii_node::worker::JobWorker;
-use atujii_proto::{DEFAULT_SPACE_ID, License, NodeConfig, RootPathRule, Visibility};
+use atujii_proto::{DEFAULT_SPACE_ID, License, Modality, NodeConfig, RootPathRule, Visibility};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -55,8 +55,14 @@ enum Command {
         #[arg(long)]
         process_jobs: bool,
     },
-    /// Inspect local toolchain (ffmpeg, ffprobe, f3d, blender), SQLite/sqlite-vec, VLM/ASR, and SigLIP 2 ONNX readiness
+    /// Inspect local toolchain (ffmpeg, ffprobe, f3d, blender), SQLite/sqlite-vec, VLM/ASR, WD Tagger, and SigLIP 2 ONNX readiness
     Doctor,
+    /// Batch-tag indexed images using the local WD14 / WD-v3 ONNX tagger and refresh FTS5 index
+    TagWd {
+        /// Re-tag images that already have tags
+        #[arg(long)]
+        force: bool,
+    },
     /// Write a starter config.toml file
     InitConfig {
         #[arg(short, long, default_value = "config.toml")]
@@ -108,6 +114,7 @@ async fn main() -> Result<()> {
             let tools = discover_tools(&cfg.tools);
             let backend = resolve_execution_provider(cfg.ai.execution_provider);
             let embedder = Siglip2OnnxProvider::from_config(&cfg.ai);
+            let wd_tagger = WdOnnxTagger::from_ai_config(&cfg.ai);
             let vlm = build_vlm_provider(&cfg.ai);
             let asr = OpenAiCompatibleAsrProvider::new(cfg.ai.asr.clone());
             let blender_worker =
@@ -132,6 +139,25 @@ async fn main() -> Result<()> {
                     format!(
                         "NOT LOADED ({})",
                         embedder.unavailable_reason().unwrap_or("unknown")
+                    )
+                }
+            );
+            println!(
+                "  WD Tagger ONNX    : {}",
+                if !wd_tagger.is_enabled() {
+                    "disabled (default)".to_string()
+                } else if wd_tagger.is_ready() {
+                    format!(
+                        "READY ({})",
+                        wd_tagger
+                            .model_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!(
+                        "NOT LOADED ({})",
+                        wd_tagger.unavailable_reason().unwrap_or("unknown")
                     )
                 }
             );
@@ -185,6 +211,107 @@ async fn main() -> Result<()> {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "not installed".into()),
                 blender_worker.is_available()
+            );
+            Ok(())
+        }
+        Command::TagWd { force } => {
+            init_tracing(false);
+            let cfg = load_or_default_config(&cli.config)?;
+            let tools = discover_tools(&cfg.tools);
+            let db = Arc::new(SqliteDatabase::connect_file(&cfg.storage.db_path).await?);
+            let node = bootstrap_node_state(&db, &cfg, &tools, &[]).await?;
+
+            let tagger = WdOnnxTagger::from_ai_config(&cfg.ai);
+            if !tagger.is_ready() {
+                anyhow::bail!(
+                    "WD Tagger is not ready: {} (enable [ai.wd_tagger] in config.toml and download model files)",
+                    tagger.unavailable_reason().unwrap_or("unknown")
+                );
+            }
+
+            let start = std::time::Instant::now();
+            let include_rating = tagger.config().include_rating;
+            let mut offset = 0usize;
+            let page_size = 500usize;
+            let mut tagged = 0usize;
+            let mut skipped = 0usize;
+            let mut errors = 0usize;
+
+            loop {
+                let assets = db
+                    .list_assets(&AssetListFilter {
+                        node_id: Some(node.id.clone()),
+                        modalities: vec![Modality::Image],
+                        limit: page_size,
+                        offset,
+                        ..Default::default()
+                    })
+                    .await?;
+                if assets.is_empty() {
+                    break;
+                }
+                let batch_len = assets.len();
+                offset += batch_len;
+
+                for mut asset in assets {
+                    if !force && !asset.tags.is_empty() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let Some(local_path) = resolve_asset_local_path(&node, &asset.rel_path) else {
+                        warn!(rel_path = %asset.rel_path, "image file missing on disk, skipping WD tag");
+                        errors += 1;
+                        continue;
+                    };
+                    let bytes = match tokio::fs::read(&local_path).await {
+                        Ok(b) => b,
+                        Err(err) => {
+                            warn!(path = %local_path.display(), "failed to read image: {err}");
+                            errors += 1;
+                            continue;
+                        }
+                    };
+                    match tagger.tag_image_bytes(&bytes).await {
+                        Ok(res) => {
+                            let new_tags = res.into_flat_tags(include_rating);
+                            if force {
+                                asset.tags = new_tags;
+                            } else {
+                                for t in new_tags {
+                                    if !asset.tags.contains(&t) {
+                                        asset.tags.push(t);
+                                    }
+                                }
+                            }
+                            if let Err(err) = db.update_asset(&asset).await {
+                                warn!(asset_id = %asset.id, "failed to save WD tags: {err}");
+                                errors += 1;
+                            } else {
+                                tagged += 1;
+                                if tagged.is_multiple_of(100) {
+                                    info!(tagged, skipped, errors, "WD tagging progress");
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!(rel_path = %asset.rel_path, "WD tagger failed: {err}");
+                            errors += 1;
+                        }
+                    }
+                }
+                if batch_len < page_size {
+                    break;
+                }
+            }
+
+            let elapsed = start.elapsed().as_secs_f64();
+            let rate = if elapsed > 0.0 {
+                tagged as f64 / elapsed
+            } else {
+                0.0
+            };
+            println!(
+                "WD tagging complete: tagged={tagged} skipped={skipped} errors={errors} elapsed={elapsed:.2}s ({rate:.1} img/s)"
             );
             Ok(())
         }
@@ -244,6 +371,7 @@ async fn main() -> Result<()> {
             if process_jobs {
                 let embedder: Arc<dyn EmbeddingProvider> =
                     Arc::new(Siglip2OnnxProvider::from_config(&cfg.ai));
+                let wd_tagger = Some(Arc::new(WdOnnxTagger::from_ai_config(&cfg.ai)));
                 let vlm = build_vlm_provider(&cfg.ai);
                 let asr: Arc<dyn AsrProvider> =
                     Arc::new(OpenAiCompatibleAsrProvider::new(cfg.ai.asr.clone()));
@@ -256,6 +384,7 @@ async fn main() -> Result<()> {
                     video_pipeline,
                     model3d_pipeline,
                     embedder,
+                    wd_tagger,
                     vlm,
                     asr,
                     has_ffmpeg: tools.ffmpeg.is_some() && tools.ffprobe.is_some(),
@@ -325,6 +454,7 @@ async fn main() -> Result<()> {
 
             let embedder: Arc<dyn EmbeddingProvider> =
                 Arc::new(Siglip2OnnxProvider::from_config(&cfg.ai));
+            let wd_tagger = Some(Arc::new(WdOnnxTagger::from_ai_config(&cfg.ai)));
             let vlm = build_vlm_provider(&cfg.ai);
             let asr: Arc<dyn AsrProvider> =
                 Arc::new(OpenAiCompatibleAsrProvider::new(cfg.ai.asr.clone()));
@@ -348,6 +478,7 @@ async fn main() -> Result<()> {
                 video_pipeline: video_pipeline.clone(),
                 model3d_pipeline: model3d_pipeline.clone(),
                 embedder: embedder.clone(),
+                wd_tagger,
                 vlm: vlm.clone(),
                 asr: asr.clone(),
                 has_ffmpeg: tools.ffmpeg.is_some() && tools.ffprobe.is_some(),

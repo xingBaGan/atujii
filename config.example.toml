@@ -54,6 +54,18 @@ onnx_model_dir = "./models/siglip2-base-patch16-naflex-v1"
 # "auto" prefers CUDA -> DirectML on Windows, CoreML on macOS, CUDA on Linux, falling back to CPU.
 execution_provider = "auto"
 
+[ai.wd_tagger]
+# Optional local WD14 / WD-v3 ONNX anime/illustration tagger (Danbooru tags -> FTS5 hybrid search).
+# Download with: .\scripts\setup-models.ps1 -WdModel wd-eva02-large-tagger-v3
+enabled = false
+model_dir = "./models/wd-tagger"
+# model_path = "./models/wd-tagger/wd-eva02-large-tagger-v3.onnx"
+# tags_csv_path = "./models/wd-tagger/wd-eva02-large-tagger-v3.csv"
+general_threshold = 0.35
+character_threshold = 0.85
+include_rating = true
+replace_underscore = true
+
 [ai.vlm]
 # Pluggable VLM shot captioner: "disabled" (default) | "ollama" | "openai_compatible" | "gemini"
 provider = "disabled"

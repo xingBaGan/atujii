@@ -20,11 +20,12 @@ RUN cargo build --release --bin atujii-node
 FROM debian:bookworm-slim AS runtime
 
 ARG TARGETARCH
-ARG ORT_VERSION=1.23.2
+ARG ORT_VERSION=1.25.1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    unzip \
     ffmpeg \
     f3d \
     libosmesa6 \
@@ -32,19 +33,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1-mesa-dri \
     && rm -rf /var/lib/apt/lists/*
 
-# Install matching architecture ONNX Runtime shared library for SigLIP 2 inference
+# Install matching architecture ONNX Runtime shared library for SigLIP 2 inference (from NuGet)
 RUN set -eux; \
     case "${TARGETARCH}" in \
-      amd64) ORT_ARCH="x64" ;; \
-      arm64) ORT_ARCH="aarch64" ;; \
+      amd64) ORT_RID="linux-x64" ;; \
+      arm64) ORT_RID="linux-arm64" ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    PKG="onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}"; \
     mkdir -p /opt/onnxruntime/lib; \
-    curl -fL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${PKG}.tgz" -o /tmp/ort.tgz; \
-    tar -xzf /tmp/ort.tgz -C /tmp; \
-    cp -a "/tmp/${PKG}/lib/"* /opt/onnxruntime/lib/; \
-    rm -rf /tmp/ort.tgz "/tmp/${PKG}"
+    curl -fL "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg" -o /tmp/ort.nupkg; \
+    unzip -o -j /tmp/ort.nupkg "runtimes/${ORT_RID}/native/*" -d /opt/onnxruntime/lib/; \
+    rm -f /tmp/ort.nupkg
 
 COPY --from=builder /src/target/release/atujii-node /usr/local/bin/atujii-node
 COPY config.example.toml /etc/atujii/config.example.toml

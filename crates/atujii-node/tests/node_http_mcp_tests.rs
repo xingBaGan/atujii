@@ -204,6 +204,7 @@ async fn live_axum_server_bearer_auth_worker_and_streamable_http_mcp_work_end_to
         video_pipeline,
         model3d_pipeline,
         embedder,
+        wd_tagger: None,
         vlm,
         asr,
         has_ffmpeg,

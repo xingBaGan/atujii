@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use atujii_ai::{AsrProvider, EmbeddingProvider, VlmProvider, align_transcript_to_shots};
+use atujii_ai::{
+    AsrProvider, EmbeddingProvider, VlmProvider, WdOnnxTagger, align_transcript_to_shots,
+};
 use atujii_core::{JobQueue, MetadataStore, VectorStore};
 use atujii_indexer::{Model3dPipeline, VideoPipeline, resolve_asset_local_path};
 use atujii_proto::{
@@ -23,6 +25,7 @@ pub struct JobWorker {
     pub video_pipeline: Arc<dyn VideoPipeline>,
     pub model3d_pipeline: Arc<dyn Model3dPipeline>,
     pub embedder: Arc<dyn EmbeddingProvider>,
+    pub wd_tagger: Option<Arc<WdOnnxTagger>>,
     pub vlm: Arc<dyn VlmProvider>,
     pub asr: Arc<dyn AsrProvider>,
     pub has_ffmpeg: bool,
@@ -222,6 +225,30 @@ impl JobWorker {
                             },
                             embedding: vec,
                         });
+                        if let Some(ref tagger) = self.wd_tagger
+                            && tagger.is_ready()
+                        {
+                            match tagger.tag_image_bytes(&bytes).await {
+                                Ok(tag_res) => {
+                                    let include_rating = tagger.config().include_rating;
+                                    let new_tags = tag_res.into_flat_tags(include_rating);
+                                    if !new_tags.is_empty() {
+                                        let mut updated = asset.clone();
+                                        for t in new_tags {
+                                            if !updated.tags.contains(&t) {
+                                                updated.tags.push(t);
+                                            }
+                                        }
+                                        if let Err(err) = self.metadata.update_asset(&updated).await {
+                                            warn!(asset_id = %asset.id, "WD tagger DB update failed: {err}");
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(asset_id = %asset.id, "WD tagger inference skipped: {err}");
+                                }
+                            }
+                        }
                     }
                     Modality::Video => {
                         let shots = self

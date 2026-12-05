@@ -78,7 +78,7 @@ pub trait EmbeddingProvider: Send + Sync {
 
 static ORT_ENV_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
-fn ensure_ort_initialized(dylib_override: Option<&str>) -> Result<(), AiError> {
+pub(crate) fn ensure_ort_initialized(dylib_override: Option<&str>) -> Result<(), AiError> {
     let res = ORT_ENV_INIT.get_or_init(|| {
         let explicit = dylib_override
             .filter(|s| !s.trim().is_empty())
@@ -132,7 +132,7 @@ fn build_ep_dispatches(chain: &[&'static str]) -> Vec<ep::ExecutionProviderDispa
     eps
 }
 
-fn build_session(model_path: &Path, chain: &[&'static str]) -> Result<Session, AiError> {
+pub(crate) fn build_session(model_path: &Path, chain: &[&'static str]) -> Result<Session, AiError> {
     let eps = build_ep_dispatches(chain);
     let mut builder = Session::builder()
         .map_err(|e| AiError::Inference(format!("ort Session::builder failed: {e}")))?

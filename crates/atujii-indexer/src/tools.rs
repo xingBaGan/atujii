@@ -45,6 +45,42 @@ fn find_in_path(binary_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn find_blender_well_known() -> Option<PathBuf> {
+    if cfg!(windows) {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
+            if let Some(val) = env::var_os(env_key) {
+                bases.push(PathBuf::from(val).join("Blender Foundation"));
+            }
+        }
+        bases.push(PathBuf::from(r"C:\Program Files\Blender Foundation"));
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for base in bases {
+            if let Ok(entries) = std::fs::read_dir(&base) {
+                for entry in entries.flatten() {
+                    let exe = entry.path().join("blender.exe");
+                    if exe.is_file() {
+                        candidates.push(exe);
+                    }
+                }
+            }
+        }
+        // Prefer the newest version folder name (e.g. "Blender 4.3" > "Blender 4.2")
+        candidates.sort();
+        return candidates.pop();
+    }
+
+    if cfg!(target_os = "macos") {
+        let mac_app = PathBuf::from("/Applications/Blender.app/Contents/MacOS/Blender");
+        if mac_app.is_file() {
+            return Some(mac_app);
+        }
+    }
+
+    None
+}
+
 fn resolve_tool(override_path: Option<&str>, binary_name: &str) -> Option<PathBuf> {
     if let Some(custom) = override_path
         && !custom.trim().is_empty()
@@ -55,7 +91,13 @@ fn resolve_tool(override_path: Option<&str>, binary_name: &str) -> Option<PathBu
         }
         return None;
     }
-    find_in_path(binary_name)
+    find_in_path(binary_name).or_else(|| {
+        if binary_name == "blender" {
+            find_blender_well_known()
+        } else {
+            None
+        }
+    })
 }
 
 /// Discovers `ffmpeg`, `ffprobe`, `f3d`, and `blender` using explicit config overrides first,

@@ -23,7 +23,7 @@ pub enum ConfigError {
 }
 
 /// Root configuration loaded from `config.toml` for `atujii-node`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 pub struct NodeConfig {
     #[serde(default)]
     pub node: NodeSection,
@@ -206,7 +206,51 @@ impl Default for AsrConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Optional local WD14 / WD-v3 ONNX anime/illustration tagger configuration.
+/// Supports SmilingWolf WD v3 (`wd-eva02-large-tagger-v3`, `wd-swinv2-tagger-v3`) and WD v1.4 ONNX models.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WdTaggerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Directory containing `<model>.onnx` and `<model>.csv` (or `model.onnx` + `selected_tags.csv`).
+    #[serde(default = "default_wd_tagger_dir")]
+    pub model_dir: String,
+    /// Optional explicit ONNX model file path (auto-discovered inside `model_dir` when omitted).
+    #[serde(default)]
+    pub model_path: Option<String>,
+    /// Optional explicit CSV tags file path (auto-discovered inside `model_dir` when omitted).
+    #[serde(default)]
+    pub tags_csv_path: Option<String>,
+    /// Confidence threshold for general tags (category 0). Default: 0.35.
+    #[serde(default = "default_wd_general_threshold")]
+    pub general_threshold: f32,
+    /// Confidence threshold for character tags (category 4). Default: 0.85.
+    #[serde(default = "default_wd_character_threshold")]
+    pub character_threshold: f32,
+    /// Whether to include the top rating tag (`rating:general`, `rating:sensitive`, etc.).
+    #[serde(default = "default_true")]
+    pub include_rating: bool,
+    /// Replace underscores with spaces in general/character tags for FTS5 search compatibility.
+    #[serde(default = "default_true")]
+    pub replace_underscore: bool,
+}
+
+impl Default for WdTaggerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model_dir: default_wd_tagger_dir(),
+            model_path: None,
+            tags_csv_path: None,
+            general_threshold: default_wd_general_threshold(),
+            character_threshold: default_wd_character_threshold(),
+            include_rating: true,
+            replace_underscore: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AiConfig {
     #[serde(default = "default_embedding_model_id")]
     pub embedding_model_id: String,
@@ -218,6 +262,8 @@ pub struct AiConfig {
     pub onnx_runtime_dylib_path: Option<String>,
     #[serde(default)]
     pub execution_provider: ExecutionProviderPreference,
+    #[serde(default)]
+    pub wd_tagger: WdTaggerConfig,
     #[serde(default)]
     pub vlm: VlmConfig,
     #[serde(default)]
@@ -233,6 +279,7 @@ impl Default for AiConfig {
             onnx_model_dir: default_onnx_model_dir(),
             onnx_runtime_dylib_path: None,
             execution_provider: ExecutionProviderPreference::Auto,
+            wd_tagger: WdTaggerConfig::default(),
             vlm: VlmConfig::default(),
             asr: AsrConfig::default(),
             gemini: GeminiFallbackConfig::default(),
@@ -335,6 +382,18 @@ fn default_asr_endpoint() -> String {
 
 fn default_asr_model() -> String {
     "whisper-1".to_string()
+}
+
+fn default_wd_tagger_dir() -> String {
+    "./models/wd-tagger".to_string()
+}
+
+fn default_wd_general_threshold() -> f32 {
+    0.35
+}
+
+fn default_wd_character_threshold() -> f32 {
+    0.85
 }
 
 #[cfg(test)]

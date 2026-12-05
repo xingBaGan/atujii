@@ -10,7 +10,7 @@ set -euo pipefail
 QUANT="fp16"
 MODEL_DIR="./models/siglip2-base-patch16-naflex-v1"
 RUNTIME_DIR="./runtime/onnxruntime"
-ORT_VERSION="${ORT_VERSION:-1.23.2}"
+ORT_VERSION="${ORT_VERSION:-1.25.1}"
 HF_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co}"
 HF_ENDPOINT="${HF_ENDPOINT%/}"
 SKIP_RUNTIME=0
@@ -83,19 +83,19 @@ if [[ "$SKIP_RUNTIME" -eq 0 ]]; then
   ARCH="$(uname -m)"
   case "${OS}:${ARCH}" in
     Darwin:arm64)
-      PKG="onnxruntime-osx-arm64-${ORT_VERSION}"
+      RID="osx-arm64"
       LIB_NAME="libonnxruntime.dylib"
       ;;
     Darwin:x86_64)
-      PKG="onnxruntime-osx-x86_64-${ORT_VERSION}"
+      RID="osx-x64"
       LIB_NAME="libonnxruntime.dylib"
       ;;
     Linux:x86_64)
-      PKG="onnxruntime-linux-x64-${ORT_VERSION}"
+      RID="linux-x64"
       LIB_NAME="libonnxruntime.so"
       ;;
     Linux:aarch64|Linux:arm64)
-      PKG="onnxruntime-linux-aarch64-${ORT_VERSION}"
+      RID="linux-arm64"
       LIB_NAME="libonnxruntime.so"
       ;;
     *)
@@ -107,11 +107,10 @@ if [[ "$SKIP_RUNTIME" -eq 0 ]]; then
   mkdir -p "$RUNTIME_DIR"
   LIB_PATH="${RUNTIME_DIR}/${LIB_NAME}"
   if [[ ! -f "$LIB_PATH" ]]; then
-    TGZ="${RUNTIME_DIR}/${PKG}.tgz"
-    download_file "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${PKG}.tgz" "$TGZ"
-    tar -xzf "$TGZ" -C "$RUNTIME_DIR"
-    cp -a "${RUNTIME_DIR}/${PKG}/lib/"* "$RUNTIME_DIR/"
-    rm -f "$TGZ"
+    NUPKG="${RUNTIME_DIR}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg"
+    download_file "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg" "$NUPKG"
+    unzip -o -j "$NUPKG" "runtimes/${RID}/native/*" -d "$RUNTIME_DIR"
+    rm -f "$NUPKG"
   else
     echo "[skip] ONNX Runtime library already exists: $LIB_PATH"
   fi

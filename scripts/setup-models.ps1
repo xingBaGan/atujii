@@ -26,8 +26,11 @@ param(
 
     [string]$ModelDir = ".\models\siglip2-base-patch16-naflex-v1",
     [string]$RuntimeDir = ".\runtime\onnxruntime",
-    [string]$OrtVersion = "1.23.2",
+    [string]$OrtVersion = "1.25.1",
     [string]$HfEndpoint = $(if ($env:HF_ENDPOINT) { $env:HF_ENDPOINT } else { "https://huggingface.co" }),
+    [ValidateSet("", "wd-eva02-large-tagger-v3", "wd-swinv2-tagger-v3", "wd-v1-4-moat-tagger-v2", "wd-v1-4-convnext-tagger-v2", "wd-v1-4-convnextv2-tagger-v2")]
+    [string]$WdModel = "",
+    [string]$WdModelDir = ".\models\wd-tagger",
     [switch]$SkipRuntime
 )
 
@@ -91,18 +94,21 @@ $onnxSubdir = Join-Path $ModelDir "onnx"
 Download-File "$HfEndpoint/$visionRepo/resolve/main/onnx/$visionOnnx" (Join-Path $onnxSubdir $visionOnnx)
 Download-File "$HfEndpoint/$visionRepo/resolve/main/onnx/$visionData" (Join-Path $onnxSubdir $visionData)
 
-# 3. ONNX Runtime DLL
+# 3. ONNX Runtime DLL (from official Microsoft NuGet package registry)
 if (-not $SkipRuntime) {
-    $pkgName = if ($Runtime -eq "gpu") { "onnxruntime-win-x64-gpu-$OrtVersion" } else { "onnxruntime-win-x64-$OrtVersion" }
-    $zipUrl  = "https://github.com/microsoft/onnxruntime/releases/download/v$OrtVersion/$pkgName.zip"
-    $zipPath = Join-Path $RuntimeDir "$pkgName.zip"
-    $dllPath = Join-Path $RuntimeDir "onnxruntime.dll"
+    $nugetPkg = if ($Runtime -eq "gpu") { "microsoft.ml.onnxruntime.gpu.windows" } else { "microsoft.ml.onnxruntime" }
+    $nupkgUrl = "https://api.nuget.org/v3-flatcontainer/$nugetPkg/$OrtVersion/$nugetPkg.$OrtVersion.nupkg"
+    $zipPath  = Join-Path $RuntimeDir "$nugetPkg.$OrtVersion.zip"
+    $extractDir = Join-Path $RuntimeDir "_ort_extract"
+    $dllPath  = Join-Path $RuntimeDir "onnxruntime.dll"
 
     if (-not (Test-Path $dllPath)) {
-        Download-File $zipUrl $zipPath
+        Download-File $nupkgUrl $zipPath
         Write-Host "[extract] $zipPath -> $RuntimeDir" -ForegroundColor Cyan
-        Expand-Archive -Path $zipPath -DestinationPath $RuntimeDir -Force
-        Copy-Item -Force (Join-Path $RuntimeDir "$pkgName\lib\*.dll") $RuntimeDir
+        if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+        Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+        Copy-Item -Force (Join-Path $extractDir "runtimes\win-x64\native\*.dll") $RuntimeDir
+        Remove-Item -Recurse -Force $extractDir
         Remove-Item -Force $zipPath
     } else {
         Write-Host "[skip] ONNX Runtime DLL already exists: $dllPath" -ForegroundColor DarkGray
@@ -114,4 +120,25 @@ if (-not $SkipRuntime) {
     Write-Host "  onnx_model_dir = `"$($ModelDir.Replace('\', '/'))`""
     Write-Host "  onnx_runtime_dylib_path = `"$absDll`""
     Write-Host "Then verify with: cargo run -p atujii-node -- doctor"
+}
+
+# 4. Optional WD14 / WD-v3 ONNX Tagger
+if ($WdModel) {
+    $wdSources = @{
+        "wd-eva02-large-tagger-v3"     = @{ repo = "SmilingWolf/wd-eva02-large-tagger-v3"; onnx = "model.onnx"; csv = "selected_tags.csv" }
+        "wd-swinv2-tagger-v3"          = @{ repo = "SmilingWolf/wd-swinv2-tagger-v3";      onnx = "model.onnx"; csv = "selected_tags.csv" }
+        "wd-v1-4-moat-tagger-v2"       = @{ repo = "honmo/wd14-collection";                onnx = "wd-v1-4-moat-tagger-v2.onnx"; csv = "wd-v1-4-moat-tagger-v2.csv" }
+        "wd-v1-4-convnext-tagger-v2"   = @{ repo = "honmo/wd14-collection";                onnx = "wd-v1-4-convnext-tagger-v2.onnx"; csv = "wd-v1-4-convnext-tagger-v2.csv" }
+        "wd-v1-4-convnextv2-tagger-v2" = @{ repo = "honmo/wd14-collection";                onnx = "wd-v1-4-convnextv2-tagger-v2.onnx"; csv = "wd-v1-4-convnextv2-tagger-v2.csv" }
+    }
+    $src = $wdSources[$WdModel]
+    $wdOnnxDest = Join-Path $WdModelDir "$WdModel.onnx"
+    $wdCsvDest  = Join-Path $WdModelDir "$WdModel.csv"
+    Download-File "$HfEndpoint/$($src.repo)/resolve/main/$($src.onnx)" $wdOnnxDest
+    Download-File "$HfEndpoint/$($src.repo)/resolve/main/$($src.csv)" $wdCsvDest
+    Write-Host ""
+    Write-Host "WD Tagger ready! Enable in config.toml [ai.wd_tagger]:" -ForegroundColor Green
+    Write-Host "  enabled = true"
+    Write-Host "  model_dir = `"$($WdModelDir.Replace('\', '/'))`""
+    Write-Host "Then tag existing images with: atujii-node tag-wd"
 }

@@ -998,10 +998,13 @@ impl ServerHandler for AtujiiMcpServer {
 pub fn build_streamable_http_service(
     ctx: McpContext,
 ) -> StreamableHttpService<AtujiiMcpServer, LocalSessionManager> {
+    let mut cfg = StreamableHttpServerConfig::default();
+    // Allow LAN / NAS / Docker host IPs when bound beyond loopback.
+    cfg.allowed_hosts.clear();
     StreamableHttpService::new(
         move || Ok(AtujiiMcpServer::new(ctx.clone())),
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        cfg,
     )
 }
 

@@ -7,6 +7,7 @@ pub mod path;
 pub use config::{
     AiConfig, AsrConfig, ExecutionProviderPreference, GeminiFallbackConfig, NodeConfig,
     NodeSection, RegistryConfig, StorageConfig, ToolsConfig, VlmConfig, VlmProviderKind,
+    WdTaggerConfig,
 };
 pub use contract::{
     ATUJII_PROTOCOL_VERSION, DEFAULT_EMBEDDING_DIM, DEFAULT_EMBEDDING_MODEL_ID,
