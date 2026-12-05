@@ -1,0 +1,36 @@
+[workspace]
+
+[package]
+name = "atujii-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Thin Tauri v2 desktop shell for Atujii Studio (embeds atujii-node locally and switches to remote NAS / registry in one click)"
+
+[lib]
+name = "atujii_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1.0"
+atujii-ai = { path = "../../../crates/atujii-ai" }
+atujii-core = { path = "../../../crates/atujii-core" }
+atujii-indexer = { path = "../../../crates/atujii-indexer" }
+atujii-node = { path = "../../../crates/atujii-node" }
+atujii-proto = { path = "../../../crates/atujii-proto" }
+axum = "0.8.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-drag = "2"
+tokio = { version = "1.45", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.16", features = ["v7"] }

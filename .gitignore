@@ -1,6 +1,11 @@
 # Rust build artifacts
 /target
 Cargo.lock
+apps/desktop/src-tauri/target
+apps/desktop/src-tauri/Cargo.lock
+apps/desktop/src-tauri/gen
+apps/desktop/node_modules
+apps/desktop/dist
 
 # Local databases & runtime data
 *.db

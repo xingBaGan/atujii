@@ -457,7 +457,97 @@ async fn live_axum_server_bearer_auth_worker_and_streamable_http_mcp_work_end_to
     assert_eq!(detail.upstream_lineage.len(), 1);
     assert_eq!(detail.upstream_lineage[0].source_asset_id, hero_asset.id);
 
-    // 8. Path traversal against `/files/cache` must be rejected
+    // 8. Phase 3 REST endpoints: Spaces, Patch Asset, List Assets, Lineage, ?token= thumb, Legacy Migrate
+    let space_resp: Value = client
+        .post(format!("{base_url}/api/v1/spaces"))
+        .bearer_auth(token)
+        .json(&json!({ "id": "team_vfx", "name": "VFX Team", "access_mode": "invite_only" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(space_resp["id"].as_str(), Some("team_vfx"));
+
+    let patched: Value = client
+        .patch(format!("{base_url}/api/v1/assets/{}", hero_asset.id))
+        .bearer_auth(token)
+        .json(&json!({
+            "visibility": "space",
+            "license": "cc0",
+            "space_id": "team_vfx",
+            "rating": 5,
+            "tags": ["cyberpunk", "hero_shot"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["visibility"].as_str(), Some("space"));
+    assert_eq!(patched["rating"].as_i64(), Some(5));
+
+    // `?token=` query auth allows HTML <img> / <video> tags to load thumbnails without custom headers
+    let thumb_resp = client
+        .get(format!("{base_url}/api/v1/assets/{}/thumb?token={token}", hero_asset.id))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(thumb_resp.bytes().await.unwrap().starts_with(b"\x89PNG"));
+
+    let lineage_list: Vec<Value> = client
+        .get(format!("{base_url}/api/v1/lineage"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lineage_list.len(), 1);
+
+    let mig_report: Value = client
+        .post(format!("{base_url}/api/v1/migrate/legacy-json"))
+        .bearer_auth(token)
+        .json(&json!({
+            "raw_json": r##"{"images":[{"id":"old-1","name":"legacy_mech.png","path":"D:\\Old\\legacy_mech.png","size":1024,"type":"image","extension":"png","favorite":true,"tags":["mecha"],"tagTranslations":{"zh":["机甲"]},"colors":["#00FFAA"]}]}"##,
+            "media_root": "D:/Old"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mig_report["imported"].as_u64(), Some(1));
+
+    let filtered_assets: Vec<Value> = client
+        .get(format!("{base_url}/api/v1/assets?tag=hero_shot&min_rating=5"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered_assets.len(), 1);
+    assert_eq!(filtered_assets[0]["id"].as_str(), Some(hero_asset.id.as_str()));
+
+    // 9. Path traversal against `/files/cache` must be rejected
     let traversal = client
         .get(format!("{base_url}/files/cache/../../etc/passwd"))
         .bearer_auth(token)

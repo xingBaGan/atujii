@@ -13,6 +13,7 @@ use atujii_indexer::{
     VideoPipeline, discover_tools, resolve_asset_local_path, run_root_watcher,
 };
 use atujii_mcp::McpContext;
+use atujii_node::migrate::migrate_legacy_images_json;
 use atujii_node::server::{bootstrap_node_state, build_router};
 use atujii_node::worker::JobWorker;
 use atujii_proto::{DEFAULT_SPACE_ID, License, Modality, NodeConfig, RootPathRule, Visibility};
@@ -62,6 +63,15 @@ enum Command {
         /// Re-tag images that already have tags
         #[arg(long)]
         force: bool,
+    },
+    /// One-click migration from legacy Electron/PouchDB `images.json` into SQLite WAL + FTS5
+    MigrateLegacy {
+        /// Path to legacy `images.json`
+        #[arg(long)]
+        file: PathBuf,
+        /// Optional base media directory used to strip absolute paths into POSIX relative paths
+        #[arg(long)]
+        root: Option<PathBuf>,
     },
     /// Write a starter config.toml file
     InitConfig {
@@ -312,6 +322,32 @@ async fn main() -> Result<()> {
             };
             println!(
                 "WD tagging complete: tagged={tagged} skipped={skipped} errors={errors} elapsed={elapsed:.2}s ({rate:.1} img/s)"
+            );
+            Ok(())
+        }
+        Command::MigrateLegacy { file, root } => {
+            init_tracing(false);
+            let cfg = load_or_default_config(&cli.config)?;
+            let tools = discover_tools(&cfg.tools);
+            let db = Arc::new(SqliteDatabase::connect_file(&cfg.storage.db_path).await?);
+            let node = bootstrap_node_state(&db, &cfg, &tools, &[]).await?;
+            let raw = std::fs::read_to_string(&file)
+                .with_context(|| format!("failed to read legacy JSON '{}'", file.display()))?;
+            let report = migrate_legacy_images_json(
+                db.as_ref(),
+                &node.id,
+                &node.owner_id,
+                &raw,
+                root.as_deref(),
+            )
+            .await?;
+            println!(
+                "Legacy migration complete: total={} imported={} updated={} skipped={} errors={}",
+                report.total,
+                report.imported,
+                report.updated,
+                report.skipped,
+                report.errors.len()
             );
             Ok(())
         }

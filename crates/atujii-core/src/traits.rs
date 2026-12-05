@@ -122,6 +122,7 @@ pub trait MetadataStore: Send + Sync {
     -> CoreResult<Vec<AssetLineage>>;
     async fn list_lineage_for_source(&self, source_asset_id: &str)
     -> CoreResult<Vec<AssetLineage>>;
+    async fn list_recent_lineage(&self, limit: usize) -> CoreResult<Vec<AssetLineage>>;
 
     // --- Full-Text Search (FTS5) ---
     async fn search_fts(&self, query: &FtsSearchQuery) -> CoreResult<Vec<FtsSearchHit>>;

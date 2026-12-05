@@ -981,6 +981,18 @@ impl MetadataStore for SqliteDatabase {
         rows.iter().map(decode_lineage).collect()
     }
 
+    async fn list_recent_lineage(&self, limit: usize) -> CoreResult<Vec<AssetLineage>> {
+        let cap = if limit == 0 { 50 } else { limit.min(500) };
+        let rows = sqlx::query(
+            "SELECT * FROM asset_lineage ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(cap as i64)
+        .fetch_all(self.pool())
+        .await?;
+
+        rows.iter().map(decode_lineage).collect()
+    }
+
     async fn search_fts(&self, query: &FtsSearchQuery) -> CoreResult<Vec<FtsSearchHit>> {
         let Some(match_expr) = build_fts_match_query(&query.query) else {
             return Ok(Vec::new());

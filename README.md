@@ -8,9 +8,10 @@ Atujii v2 专为 **AI 视频生成 Agent**（Claude / Cursor / Antigravity / Ope
 
 ---
 
-## 核心特性（Phase 1 + Phase 2 已就绪）
+## 核心特性（Phase 1 – Phase 3 已就绪）
 
 - **纯跨平台 Rust Workspace**：同一套代码同时支持 **Windows GPU 算力主机**、**macOS Apple Silicon** 与 **Linux `amd64/arm64` NAS Docker**；所有入库相对路径统一规范化为 POSIX `/` 格式。
+- **Tauri v2 超薄跨平台客户端（`apps/desktop`）**：单机启动自动内嵌 `atujii-node`，一键切换「本机内嵌 / 个人 NAS / 中心共享池」；内置 60fps 虚拟化素材瀑布流、主色/标签/评分/共享策略筛选、视频镜头时间轴与 4×3 Contact Sheet 抽帧、3D 四视图与 RGB/Depth/Wireframe/Normal 渲染、目录共享策略面板、Agent 选材血缘历史、旧版 `images.json` 一键迁移，以及基于 `tauri-plugin-drag` 的原生拖出到剪映 / PR / Blender / ComfyUI。
 - **7×24 实时监听自动入库（`notify`）**：自动感知目录新增/修改/删除事件（Windows `ReadDirectoryChangesW` / macOS `FSEvents` / Linux `inotify`），防抖后自动 BLAKE3 增量入库或级联清理索引。
 - **本地纯免费优先 + 可插拔深度视频理解**：内嵌静态编译 `sqlite-vec` + SQLite WAL/FTS5（中英文混合精确短语检索）+ 本地 **SigLIP 2 NaFlex ONNX**（`ort` 动态加载，Windows 自动优先 `CUDA → DirectML → CPU`，无 PyTorch 依赖）。按需可启用 **VLM 镜头描述**（本地 Ollama / Qwen-VL / vLLM / Gemini）与 **ASR 语音字幕时间码对齐**（`whisper.cpp` / `faster-whisper` / OpenAI Whisper），均默认关闭。
 - **多设备零拷贝互通 & HTTP 206 流媒体**：支持按 `client_id`/`client_os` 解析 SMB 零拷贝路径（如 `Z:\NAS\...` 或 `/Volumes/NAS/...`），并提供无内存缓冲的 HTTP `206 Partial Content` 字节范围代理流与可选 `blender-worker`（`.blend` 骨骼/动画深度解析 + Normal 通道渲染）。
@@ -124,6 +125,27 @@ cp config.example.toml config.toml
 # watch_roots.path 设为 "/media"
 
 ATUJII_MEDIA_DIR=/path/to/your/nas/media docker compose -f docker/docker-compose.yml up -d --build
+```
+
+---
+
+## Tauri v2 超薄桌面客户端（Phase 3）
+
+```bash
+cd apps/desktop
+pnpm install
+
+# 方式 A：纯浏览器预览前端（连接本机或 NAS 已运行的 atujii-node）
+pnpm dev
+
+# 方式 B：启动 Tauri v2 原生桌面端（自动内嵌 atujii-node + 原生拖出到剪映/PR/Blender）
+cargo install tauri-cli --version "^2"   # 首次安装
+cargo tauri dev
+```
+
+旧版 Electron `images.json` 也可以直接通过 CLI 一键迁移：
+```bash
+cargo run --release -p atujii-node -- migrate-legacy --file /path/to/images.json --root /path/to/media
 ```
 
 ---

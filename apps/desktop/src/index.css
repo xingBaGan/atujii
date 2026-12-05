@@ -1,0 +1,19 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #262d40 #0d1018;
+  }
+
+  body {
+    overflow: hidden;
+  }
+}
+
+.studio-grid-bg {
+  background-image: radial-gradient(rgba(56, 189, 248, 0.06) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
