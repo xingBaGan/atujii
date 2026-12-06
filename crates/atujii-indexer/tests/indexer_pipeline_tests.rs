@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use atujii_core::{AssetListFilter, FtsSearchQuery, JobQueue, MetadataStore, SqliteDatabase};
 use atujii_indexer::{
-    FfmpegVideoPipeline, IncrementalScanner, VideoPipeline, discover_tools,
-    resolve_asset_local_path, root_namespace_prefix, run_root_watcher,
+    ChromaKeyKind, FfmpegVideoPipeline, IncrementalScanner, VideoPipeline,
+    analyze_video_shots_chroma, discover_tools, resolve_asset_local_path, root_namespace_prefix,
+    run_root_watcher,
 };
 use atujii_proto::{
     DEFAULT_OWNER_ID, DEFAULT_SPACE_ID, JobStatus, License, Modality, Node, NodeCapabilities,
@@ -446,4 +447,71 @@ async fn multi_root_prefix_isolates_identical_filenames_and_preserves_legacy_pri
     let remaining = db.list_assets(&AssetListFilter::default()).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, legacy_a.id);
+}
+
+#[tokio::test]
+async fn green_screen_meme_video_skips_empty_midpoint_and_captures_peak_action() {
+    let tools = discover_tools(&ToolsConfig::default());
+    let Some(ref ffmpeg) = tools.ffmpeg else {
+        return; // skip cleanly if ffmpeg is not installed
+    };
+    if tools.ffprobe.is_none() {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let video_path = tmp.path().join("meme_green_screen.mp4");
+    let cache_dir = tmp.path().join("shots");
+
+    // Generate a 4-second green-screen MP4:
+    //   0.0s .. 2.3s: pure empty green screen (#00DD20) -> 50% midpoint (2.0s) is EMPTY!
+    //   2.3s .. 4.0s: bright red foreground square appears in the center on green screen
+    let status = Command::new(ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#00DD20:s=320x180:d=4:r=25,drawbox=x=110:y=40:w=100:h=100:color=red@1.0:t=fill:enable='gte(t,2.3)'",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            video_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "ffmpeg failed to synthesize green-screen test mp4");
+
+    let pipeline = FfmpegVideoPipeline::from_tools(&tools);
+    let shots = pipeline
+        .detect_shots(&video_path, "asset-meme-gs", &cache_dir)
+        .await
+        .unwrap();
+    assert!(!shots.is_empty());
+
+    // Must have captured at least one keyframe AFTER t=2.3s where the red subject is visible
+    assert!(
+        shots.iter().any(|s| s.keyframe_ms >= 2_300),
+        "expected peak-frame sampler to capture action after 2300ms, got shots: {shots:?}"
+    );
+
+    let proxy_refs: Vec<Option<&str>> = shots
+        .iter()
+        .map(|s| s.keyframe_proxy_path.as_deref())
+        .collect();
+    let summary = analyze_video_shots_chroma(&proxy_refs).unwrap();
+    assert_eq!(summary.kind, ChromaKeyKind::GreenScreen);
+    assert!(
+        summary.max_foreground_ratio > 0.10,
+        "expected substantial foreground in peak shot, got {}",
+        summary.max_foreground_ratio
+    );
+    assert!(
+        shots[summary.best_shot_index].keyframe_ms >= 2_300,
+        "best_shot_index should point to the non-empty action frame"
+    );
 }

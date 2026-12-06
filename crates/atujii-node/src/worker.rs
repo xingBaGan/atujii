@@ -7,7 +7,10 @@ use atujii_ai::{
     AsrProvider, EmbeddingProvider, VlmProvider, WdOnnxTagger, align_transcript_to_shots,
 };
 use atujii_core::{JobQueue, MetadataStore, VectorStore};
-use atujii_indexer::{Model3dPipeline, VideoPipeline, resolve_asset_local_path};
+use atujii_indexer::{
+    Model3dPipeline, VideoPipeline, analyze_video_shots_chroma, prepare_chroma_embedding_bytes,
+    resolve_asset_local_path,
+};
 use atujii_proto::{
     Job, JobType, Modality, NewJob, VectorEntityType, VectorPayload, VectorRecord,
 };
@@ -127,6 +130,53 @@ impl JobWorker {
                     .replace_video_shots(&asset.id, &shots)
                     .await
                     .map_err(|e| (e.to_string(), true))?;
+
+                // Pure-local heuristic chroma-key (green/blue screen) analysis, auto-tagging,
+                // foreground-only dominant color extraction, and peak thumbnail shot selection.
+                let proxy_refs: Vec<Option<&str>> = shots
+                    .iter()
+                    .map(|s| s.keyframe_proxy_path.as_deref())
+                    .collect();
+                if let Some(summary) = analyze_video_shots_chroma(&proxy_refs) {
+                    let mut updated = asset.clone();
+
+                    if !summary.dominant_colors.is_empty() {
+                        updated.dominant_colors = summary.dominant_colors.clone();
+                    }
+
+                    if summary.kind.is_chroma_key() {
+                        for &tag in summary.kind.auto_tags() {
+                            if !updated.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                                updated.tags.push(tag.to_string());
+                            }
+                        }
+                    }
+
+                    let chroma_meta = serde_json::json!({
+                        "kind": summary.kind,
+                        "best_shot_index": summary.best_shot_index,
+                        "max_foreground_ratio": summary.max_foreground_ratio,
+                        "avg_bg_ratio": summary.avg_bg_ratio,
+                    });
+                    match updated.extra_meta.as_mut() {
+                        Some(serde_json::Value::Object(map)) => {
+                            map.insert("chroma_key".to_string(), chroma_meta);
+                        }
+                        _ => {
+                            updated.extra_meta = Some(serde_json::json!({
+                                "chroma_key": chroma_meta,
+                            }));
+                        }
+                    }
+
+                    updated.sync_rev += 1;
+                    if let Err(err) = self.metadata.update_asset(&updated).await {
+                        warn!(
+                            asset_id = %asset.id,
+                            "failed to persist video chroma-key metadata/tags: {err}"
+                        );
+                    }
+                }
 
                 let _ = self
                     .jobs
@@ -264,12 +314,27 @@ impl JobWorker {
                             if !proxy_path.is_file() {
                                 continue;
                             }
-                            let bytes = tokio::fs::read(proxy_path)
+                            let raw_bytes = tokio::fs::read(proxy_path)
                                 .await
                                 .map_err(|e| (e.to_string(), true))?;
+                            // For green/blue-screen keyframes, tightly crop the foreground and
+                            // neutralize the chroma-key backdrop before SigLIP 2 encoding so
+                            // embeddings reflect the meme subject rather than the green backdrop.
+                            let (embed_bytes, neutralized) = tokio::task::spawn_blocking(move || {
+                                prepare_chroma_embedding_bytes(&raw_bytes)
+                            })
+                            .await
+                            .map_err(|e| (e.to_string(), true))?;
+                            if neutralized {
+                                debug!(
+                                    asset_id = %asset.id,
+                                    shot_id = %shot.id,
+                                    "using foreground-cropped neutralized frame for SigLIP 2 embedding"
+                                );
+                            }
                             let vec = self
                                 .embedder
-                                .embed_image_bytes(&bytes)
+                                .embed_image_bytes(&embed_bytes)
                                 .await
                                 .map_err(|e| (e.to_string(), true))?;
                             records.push(VectorRecord {
@@ -348,6 +413,7 @@ impl JobWorker {
                     .list_video_shots(&asset.id)
                     .await
                     .map_err(|e| (e.to_string(), true))?;
+                let mut collected_tags: Vec<String> = Vec::new();
                 for shot in &mut shots {
                     if shot.caption.is_some() {
                         continue;
@@ -366,11 +432,31 @@ impl JobWorker {
                     shot.caption = Some(desc.caption);
                     shot.camera_motion = desc.camera_motion;
                     shot.shot_type = desc.shot_type;
+                    for tag in desc.tags {
+                        let clean = tag.trim().to_string();
+                        if !clean.is_empty() && !collected_tags.contains(&clean) {
+                            collected_tags.push(clean);
+                        }
+                    }
                 }
                 self.metadata
                     .replace_video_shots(&asset.id, &shots)
                     .await
                     .map_err(|e| (e.to_string(), true))?;
+                if !collected_tags.is_empty() {
+                    let mut updated = asset.clone();
+                    let mut changed = false;
+                    for tag in collected_tags {
+                        if !updated.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                            updated.tags.push(tag);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        updated.sync_rev += 1;
+                        let _ = self.metadata.update_asset(&updated).await;
+                    }
+                }
                 Ok(())
             }
             JobType::Asr => {

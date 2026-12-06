@@ -1,5 +1,6 @@
 pub mod bitmap_font;
 pub mod blender;
+pub mod chroma_key;
 pub mod image_meta;
 pub mod model3d;
 pub mod pipeline;
@@ -9,6 +10,10 @@ pub mod video;
 pub mod watcher;
 
 pub use blender::{BlenderWorker, HybridModel3dPipeline, parse_blender_inspect_stdout};
+pub use chroma_key::{
+    ChromaFrameAnalysis, ChromaKeyKind, NormalizedBBox, VideoChromaSummary, analyze_frame_chroma,
+    analyze_video_shots_chroma, prepare_chroma_embedding_bytes, prepare_chroma_embedding_image,
+};
 pub use image_meta::{
     ImageMetadata, compute_dhash, extract_image_metadata, generate_thumbnail, hamming_distance,
 };

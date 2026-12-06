@@ -8,6 +8,7 @@ use serde::Deserialize;
 use tokio::process::Command;
 
 use crate::bitmap_font::{draw_label_banner, format_timestamp_ms};
+use crate::chroma_key::analyze_frame_chroma;
 use crate::image_meta::{compute_dhash, hamming_distance};
 use crate::pipeline::{IndexerError, VideoPipeline, VideoProbeInfo};
 use crate::tools::DiscoveredTools;
@@ -277,14 +278,186 @@ impl VideoPipeline for FfmpegVideoPipeline {
         let asset_proxy_dir = proxy_dir.join(asset_id);
         std::fs::create_dir_all(&asset_proxy_dir)?;
 
+        // Special path for short single-shot chroma-key (e.g., green-screen meme) clips:
+        // Meme green-screen videos rarely trigger FFmpeg's `scene > 0.35` cut detector because
+        // the backdrop stays flat green, so taking only the 50% midpoint can land on empty green
+        // or miss the action peak. Sample 5 timestamps, skip empty green frames, and keep up to
+        // 3 visually distinct peak action keyframes in chronological order.
+        if intervals.len() == 1 && (1_200..=20_000).contains(&duration_ms) {
+            let mid_ms = duration_ms / 2;
+            let probe_file = asset_proxy_dir.join("shot_probe_mid.png");
+            self.extract_frame(video_path, mid_ms, &probe_file).await?;
+
+            let mid_analysis = image::open(&probe_file)
+                .ok()
+                .map(|img| (compute_dhash(&img), analyze_frame_chroma(&img)));
+
+            if let Some((mid_hash, mid_chroma)) = mid_analysis
+                && mid_chroma.kind.is_chroma_key()
+            {
+                struct Candidate {
+                    ts_ms: i64,
+                    path: PathBuf,
+                    dhash: u64,
+                    score: f32,
+                    fg_ratio: f32,
+                }
+
+                let mut candidates = vec![Candidate {
+                    ts_ms: mid_ms,
+                    path: probe_file,
+                    dhash: mid_hash,
+                    score: mid_chroma.peak_frame_score(),
+                    fg_ratio: mid_chroma.foreground_ratio,
+                }];
+
+                for (k, frac) in [0.15_f64, 0.32, 0.68, 0.85].into_iter().enumerate() {
+                    let ts_ms = ((duration_ms as f64) * frac).round() as i64;
+                    let cand_path = asset_proxy_dir.join(format!("shot_probe_{k}.png"));
+                    if self.extract_frame(video_path, ts_ms, &cand_path).await.is_ok()
+                        && let Ok(img) = image::open(&cand_path)
+                    {
+                        let chroma = analyze_frame_chroma(&img);
+                        candidates.push(Candidate {
+                            ts_ms,
+                            path: cand_path,
+                            dhash: compute_dhash(&img),
+                            score: chroma.peak_frame_score(),
+                            fg_ratio: chroma.foreground_ratio,
+                        });
+                    }
+                }
+
+                // Prefer non-empty foreground candidates if any exist
+                let has_non_empty = candidates.iter().any(|c| c.fg_ratio >= 0.015);
+                let mut ranked_indices: Vec<usize> = (0..candidates.len())
+                    .filter(|&i| !has_non_empty || candidates[i].fg_ratio >= 0.015)
+                    .collect();
+                ranked_indices.sort_by(|&a, &b| {
+                    candidates[b]
+                        .score
+                        .partial_cmp(&candidates[a].score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+                // Greedily pick up to 3 visually distinct peak frames (dHash distance > 4)
+                let mut picked_indices: Vec<usize> = Vec::new();
+                for idx in ranked_indices {
+                    if picked_indices.len() >= 3 {
+                        break;
+                    }
+                    let distinct = picked_indices
+                        .iter()
+                        .all(|&p| hamming_distance(candidates[p].dhash, candidates[idx].dhash) > 4);
+                    if distinct {
+                        picked_indices.push(idx);
+                    }
+                }
+                if picked_indices.is_empty() {
+                    picked_indices.push(0);
+                }
+
+                // Order picked keyframes chronologically so timeline UI stays monotonic
+                picked_indices.sort_by_key(|&i| candidates[i].ts_ms);
+
+                let mut shots = Vec::with_capacity(picked_indices.len());
+                let count = picked_indices.len();
+                for (shot_idx, &cand_idx) in picked_indices.iter().enumerate() {
+                    let start_ms = if shot_idx == 0 {
+                        0
+                    } else {
+                        (candidates[picked_indices[shot_idx - 1]].ts_ms + candidates[cand_idx].ts_ms)
+                            / 2
+                    };
+                    let end_ms = if shot_idx + 1 == count {
+                        duration_ms
+                    } else {
+                        (candidates[cand_idx].ts_ms + candidates[picked_indices[shot_idx + 1]].ts_ms)
+                            / 2
+                    };
+                    let final_proxy = asset_proxy_dir.join(format!("shot_{shot_idx:04}.png"));
+                    std::fs::rename(&candidates[cand_idx].path, &final_proxy)?;
+
+                    shots.push(VideoShot {
+                        id: new_uuid_v7(),
+                        asset_id: asset_id.to_string(),
+                        shot_index: shot_idx as i32,
+                        start_ms,
+                        end_ms: end_ms.max(start_ms + 1),
+                        keyframe_ms: candidates[cand_idx].ts_ms,
+                        keyframe_proxy_path: Some(
+                            final_proxy.to_string_lossy().replace('\\', "/"),
+                        ),
+                        caption: None,
+                        camera_motion: None,
+                        shot_type: None,
+                        transcript: None,
+                    });
+                }
+
+                // Clean up unselected probe PNGs
+                for (i, cand) in candidates.iter().enumerate() {
+                    if !picked_indices.contains(&i) {
+                        let _ = std::fs::remove_file(&cand.path);
+                    }
+                }
+
+                return Ok(shots);
+            } else {
+                // Non-chroma-key single-shot clip: reuse the already-extracted midpoint frame directly
+                let final_proxy = asset_proxy_dir.join("shot_0000.png");
+                std::fs::rename(&probe_file, &final_proxy)?;
+                return Ok(vec![VideoShot {
+                    id: new_uuid_v7(),
+                    asset_id: asset_id.to_string(),
+                    shot_index: 0,
+                    start_ms: 0,
+                    end_ms: duration_ms,
+                    keyframe_ms: mid_ms,
+                    keyframe_proxy_path: Some(final_proxy.to_string_lossy().replace('\\', "/")),
+                    caption: None,
+                    camera_motion: None,
+                    shot_type: None,
+                    transcript: None,
+                }]);
+            }
+        }
+
         let mut shots = Vec::with_capacity(intervals.len());
         let mut prev_dhash: Option<u64> = None;
 
         for (idx, (start_ms, end_ms)) in intervals.into_iter().enumerate() {
-            let keyframe_ms = start_ms + (end_ms - start_ms) / 2;
+            let mut keyframe_ms = start_ms + (end_ms - start_ms) / 2;
             let proxy_file = asset_proxy_dir.join(format!("shot_{idx:04}.png"));
 
             self.extract_frame(video_path, keyframe_ms, &proxy_file).await?;
+
+            // For chroma-key shots whose midpoint landed on near-empty green/blue screen,
+            // probe 25% and 75% to pick a stronger foreground frame.
+            if end_ms - start_ms >= 1_000
+                && let Ok(mid_img) = image::open(&proxy_file)
+            {
+                let mid_chroma = analyze_frame_chroma(&mid_img);
+                if mid_chroma.kind.is_chroma_key() && mid_chroma.foreground_ratio < 0.08 {
+                    let mut best_score = mid_chroma.peak_frame_score();
+                    for frac in [0.25_f64, 0.75] {
+                        let cand_ms = start_ms + (((end_ms - start_ms) as f64) * frac).round() as i64;
+                        let cand_file = asset_proxy_dir.join(format!("shot_{idx:04}_cand.png"));
+                        if self.extract_frame(video_path, cand_ms, &cand_file).await.is_ok() {
+                            if let Ok(cand_img) = image::open(&cand_file) {
+                                let score = analyze_frame_chroma(&cand_img).peak_frame_score();
+                                if score > best_score {
+                                    best_score = score;
+                                    keyframe_ms = cand_ms;
+                                    let _ = std::fs::rename(&cand_file, &proxy_file);
+                                    continue;
+                                }
+                            }
+                            let _ = std::fs::remove_file(&cand_file);
+                        }
+                    }
+                }
+            }
 
             // dHash deduplication: if consecutive sub-shots are visually identical (distance <= 3)
             // and this isn't the first shot, extend the previous shot's end_ms instead of duplicating!

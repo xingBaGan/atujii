@@ -7,7 +7,7 @@ use atujii_ai::{
     AsrProvider, EmbeddingProvider, OpenAiCompatibleAsrProvider, Siglip2OnnxProvider,
     WdOnnxTagger, build_vlm_provider, resolve_execution_provider,
 };
-use atujii_core::{AssetListFilter, MetadataStore, SqliteDatabase};
+use atujii_core::{AssetListFilter, JobQueue, MetadataStore, SqliteDatabase};
 use atujii_indexer::{
     BlenderWorker, FfmpegVideoPipeline, HybridModel3dPipeline, IncrementalScanner, Model3dPipeline,
     VideoPipeline, discover_tools, resolve_asset_local_path, run_root_watcher,
@@ -16,7 +16,9 @@ use atujii_mcp::McpContext;
 use atujii_node::migrate::migrate_legacy_images_json;
 use atujii_node::server::{bootstrap_node_state, build_router};
 use atujii_node::worker::JobWorker;
-use atujii_proto::{DEFAULT_SPACE_ID, License, Modality, NodeConfig, RootPathRule, Visibility};
+use atujii_proto::{
+    DEFAULT_SPACE_ID, JobType, License, Modality, NewJob, NodeConfig, RootPathRule, Visibility,
+};
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -52,6 +54,9 @@ enum Command {
         /// Optional ad-hoc directory to scan in addition to config.toml watch_roots
         #[arg(long)]
         root: Option<PathBuf>,
+        /// Re-enqueue `video_shots` (+ downstream chroma-key/SigLIP 2) for all already-indexed videos
+        #[arg(long)]
+        reprocess_videos: bool,
         /// Drain all executable pending jobs immediately after scanning
         #[arg(long)]
         process_jobs: bool,
@@ -351,7 +356,11 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Scan { root, process_jobs } => {
+        Command::Scan {
+            root,
+            reprocess_videos,
+            process_jobs,
+        } => {
             init_tracing(false);
             let cfg = load_or_default_config(&cli.config)?;
             let tools = discover_tools(&cfg.tools);
@@ -401,6 +410,30 @@ async fn main() -> Result<()> {
                     rep.skipped_unchanged,
                     rep.queued_jobs,
                     rep.errors.len()
+                );
+            }
+
+            if reprocess_videos {
+                let videos = db
+                    .list_assets(&AssetListFilter {
+                        modalities: vec![Modality::Video],
+                        limit: 100_000,
+                        ..Default::default()
+                    })
+                    .await?;
+                for video in &videos {
+                    db.enqueue_job(&NewJob {
+                        asset_id: Some(video.id.clone()),
+                        job_type: JobType::VideoShots,
+                        priority: 5,
+                        max_attempts: 3,
+                        payload: None,
+                    })
+                    .await?;
+                }
+                println!(
+                    "Re-enqueued video_shots (chroma-key + peak-frame + SigLIP 2) for {} video(s).",
+                    videos.len()
                 );
             }
 

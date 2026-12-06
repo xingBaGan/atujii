@@ -749,17 +749,32 @@ async fn serve_asset_thumb_handler(
             .ok()
             .flatten()
             .and_then(|node| resolve_asset_local_path(&node, &asset.rel_path)),
-        Modality::Video => state
-            .db
-            .list_video_shots(&asset.id)
-            .await
-            .ok()
-            .and_then(|shots| {
-                shots
-                    .into_iter()
-                    .find_map(|s| s.keyframe_proxy_path.map(PathBuf::from))
-            })
-            .filter(|p| p.is_file()),
+        Modality::Video => {
+            let preferred_idx = asset
+                .extra_meta
+                .as_ref()
+                .and_then(|m| m.get("chroma_key"))
+                .and_then(|c| c.get("best_shot_index"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            state
+                .db
+                .list_video_shots(&asset.id)
+                .await
+                .ok()
+                .and_then(|shots| {
+                    preferred_idx
+                        .and_then(|idx| shots.get(idx))
+                        .and_then(|s| s.keyframe_proxy_path.as_ref().map(PathBuf::from))
+                        .filter(|p| p.is_file())
+                        .or_else(|| {
+                            shots
+                                .into_iter()
+                                .find_map(|s| s.keyframe_proxy_path.map(PathBuf::from))
+                                .filter(|p| p.is_file())
+                        })
+                })
+        }
         Modality::Model3d => state
             .db
             .list_model_views(&asset.id)
