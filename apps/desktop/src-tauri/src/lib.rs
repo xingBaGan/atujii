@@ -333,6 +333,47 @@ async fn pick_json_file(app: AppHandle) -> Result<Option<(String, String)>, Stri
 }
 
 #[tauri::command]
+fn resolve_dropped_directories(paths: Vec<String>) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    for raw in paths {
+        let trimmed = raw.trim();
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(trimmed)
+            .trim();
+        if unquoted.is_empty() {
+            continue;
+        }
+        let p = Path::new(unquoted);
+        let target_dir = if p.is_dir() {
+            p.to_path_buf()
+        } else if p.is_file() {
+            match p.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => continue,
+            }
+        } else {
+            continue;
+        };
+
+        let dir_str = target_dir.to_string_lossy().into_owned();
+        let already = dirs.iter().any(|existing| {
+            if cfg!(target_os = "windows") {
+                existing.eq_ignore_ascii_case(&dir_str)
+            } else {
+                existing == &dir_str
+            }
+        });
+        if !already {
+            dirs.push(dir_str);
+        }
+    }
+    dirs
+}
+
+#[tauri::command]
 fn reveal_in_file_manager(path: String) -> Result<(), String> {
     let target = Path::new(&path);
     if !target.exists() {
@@ -391,6 +432,7 @@ pub fn run() {
             prepare_drag_file,
             pick_directory,
             pick_json_file,
+            resolve_dropped_directories,
             reveal_in_file_manager,
         ])
         .run(tauri::generate_context!())

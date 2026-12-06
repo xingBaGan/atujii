@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebview, type DragDropEvent } from '@tauri-apps/api/webview';
 import type { EmbeddedNodeInfo } from '../types';
 
 declare global {
@@ -47,6 +48,18 @@ export const TauriBridge = {
   async pickDirectory(): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     return await invoke<string | null>('pick_directory');
+  },
+
+  async resolveDroppedDirectories(paths: string[]): Promise<string[]> {
+    if (!isTauriRuntime()) return [];
+    return await invoke<string[]>('resolve_dropped_directories', { paths });
+  },
+
+  async onDragDropEvent(handler: (payload: DragDropEvent) => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {};
+    return await getCurrentWebview().onDragDropEvent((event) => {
+      handler(event.payload);
+    });
   },
 
   async pickLegacyJson(): Promise<{ path: string; content: string } | null> {

@@ -90,8 +90,10 @@ export const App: React.FC = () => {
   const [lineage, setLineage] = useState<AssetLineage[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [dropActive, setDropActive] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [extractTriggerSeq, setExtractTriggerSeq] = useState(0);
+  const isDraggingOutRef = useRef(false);
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -272,7 +274,12 @@ export const App: React.FC = () => {
       const reports = await api.triggerScan();
       const added = reports.reduce((acc, r) => acc + r.added, 0);
       const updated = reports.reduce((acc, r) => acc + r.updated, 0);
-      notify(`Scan finished: +${added} added, ${updated} updated`);
+      const allErrors = reports.flatMap((r) => r.errors);
+      if (allErrors.length > 0) {
+        notify(`Scan (+${added}, ${updated} upd) · Error: ${allErrors[0]}`);
+      } else {
+        notify(`Scan finished: +${added} added, ${updated} updated`);
+      }
       await Promise.all([refreshAssets(), refreshSecondary()]);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err));
@@ -281,8 +288,96 @@ export const App: React.FC = () => {
     }
   };
 
+  // Zero-copy native drag-and-drop of local folders directly onto the Tauri window
+  useEffect(() => {
+    if (!TauriBridge.isDesktop()) return;
+    let active = true;
+    let unlistenFn: (() => void) | null = null;
+
+    void TauriBridge.onDragDropEvent((payload) => {
+      if (!active || isDraggingOutRef.current) return;
+      if (payload.type === 'enter' || payload.type === 'over') {
+        setDropActive(true);
+      } else if (payload.type === 'leave') {
+        setDropActive(false);
+      } else if (payload.type === 'drop') {
+        setDropActive(false);
+        const rawPaths = payload.paths;
+        if (!rawPaths || rawPaths.length === 0) return;
+        void (async () => {
+          setScanning(true);
+          try {
+            const dirs = await TauriBridge.resolveDroppedDirectories(rawPaths);
+            if (dirs.length === 0) {
+              notify(
+                locale === 'zh'
+                  ? '未识别到有效的本地目录路径'
+                  : 'No valid local directories detected in drop',
+              );
+              return;
+            }
+            const currentNode = await api.getNode();
+            const existing = currentNode.root_paths ?? [];
+            const merged = [...existing];
+            let newlyAdded = 0;
+            for (const dir of dirs) {
+              const dup = merged.some((r) => r.path.toLowerCase() === dir.toLowerCase());
+              if (!dup) {
+                merged.push({
+                  path: dir,
+                  default_space_id: 'personal',
+                  default_visibility: 'private',
+                  default_license: 'private',
+                });
+                newlyAdded += 1;
+              }
+            }
+            if (newlyAdded > 0) {
+              await api.updateNodeRoots(merged, currentNode.path_mappings);
+            }
+            const reports = await api.triggerScan();
+            const added = reports.reduce((acc, r) => acc + r.added, 0);
+            const updated = reports.reduce((acc, r) => acc + r.updated, 0);
+            const allErrors = reports.flatMap((r) => r.errors);
+            await Promise.all([refreshMetadata(), refreshAssets(), refreshSecondary()]);
+            setActiveTab('gallery');
+            if (allErrors.length > 0) {
+              notify(
+                locale === 'zh'
+                  ? `原地扫描完成（+${added} 新增，${updated} 更新）· 错误：${allErrors[0]}`
+                  : `In-place scan (+${added}, ${updated} upd) · Error: ${allErrors[0]}`,
+              );
+            } else {
+              notify(
+                locale === 'zh'
+                  ? `已原地接入 ${newlyAdded > 0 ? `${newlyAdded} 个新目录` : `${dirs.length} 个目录`}（零拷贝）：+${added} 新增，${updated} 更新`
+                  : `Indexed ${newlyAdded > 0 ? `${newlyAdded} new folder(s)` : `${dirs.length} folder(s)`} in-place (zero copy): +${added} added, ${updated} updated`,
+              );
+            }
+          } catch (err) {
+            notify(err instanceof Error ? err.message : String(err));
+          } finally {
+            setScanning(false);
+          }
+        })();
+      }
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlistenFn = fn;
+      }
+    });
+
+    return () => {
+      active = false;
+      if (unlistenFn) unlistenFn();
+    };
+  }, [api, locale, notify, refreshAssets, refreshMetadata, refreshSecondary]);
+
   const handleCardDragOut = useCallback(
     async (asset: Asset) => {
+      isDraggingOutRef.current = true;
       try {
         const resolved = await api
           .resolvePaths(asset.id, profile.clientId, detectClientOs())
@@ -300,6 +395,10 @@ export const App: React.FC = () => {
         }
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err));
+      } finally {
+        window.setTimeout(() => {
+          isDraggingOutRef.current = false;
+        }, 300);
       }
     },
     [api, profile.clientId, notify],
@@ -794,6 +893,25 @@ export const App: React.FC = () => {
         </div>
         <div className="truncate">{t.shortcutsHint}</div>
       </footer>
+
+      {/* Native Zero-Copy Folder Drop Overlay */}
+      {dropActive && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm">
+          <div className="flex flex-col items-center gap-3 rounded-3xl border-2 border-dashed border-cyan-400 bg-studio-panel/95 px-12 py-10 text-center shadow-2xl">
+            <FolderCog className="h-12 w-12 text-cyan-400" />
+            <div className="text-base font-semibold text-slate-100">
+              {locale === 'zh'
+                ? '松手即可原地索引文件夹（零拷贝）'
+                : 'Drop folders here to index in-place (Zero Copy)'}
+            </div>
+            <div className="text-xs text-slate-400">
+              {locale === 'zh'
+                ? '不复制原素材，自动加入监听目录并扫描入库、排队 AI 向量 / 镜头 / 3D 分析'
+                : 'Original files stay untouched on disk; automatically adds watch roots and queues AI analysis'}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toast Notification */}
       {toast && (

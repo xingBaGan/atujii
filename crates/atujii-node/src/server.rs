@@ -390,6 +390,17 @@ async fn node_info_handler(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "local node not registered".to_string()))
 }
 
+fn sanitize_root_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(trimmed)
+        .trim();
+    unquoted.to_string()
+}
+
 async fn update_node_roots_handler(
     State(state): State<AppState>,
     Json(body): Json<UpdateNodeRootsBody>,
@@ -401,7 +412,25 @@ async fn update_node_roots_handler(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "local node not registered".to_string()))?;
 
-    node.root_paths = body.root_paths;
+    let mut cleaned_roots: Vec<RootPathRule> = Vec::with_capacity(body.root_paths.len());
+    for mut rule in body.root_paths {
+        rule.path = sanitize_root_path(&rule.path);
+        if rule.path.is_empty() {
+            continue;
+        }
+        let dup = cleaned_roots.iter().any(|existing| {
+            if cfg!(target_os = "windows") {
+                existing.path.eq_ignore_ascii_case(&rule.path)
+            } else {
+                existing.path == rule.path
+            }
+        });
+        if !dup {
+            cleaned_roots.push(rule);
+        }
+    }
+
+    node.root_paths = cleaned_roots;
     if let Some(mappings) = body.path_mappings {
         node.path_mappings = mappings;
     }
@@ -1020,11 +1049,14 @@ async fn trigger_scan_handler(
 
     let mut reports = Vec::new();
     for rule in &roots {
-        let rep = scanner
-            .scan_root(rule)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        reports.push(rep);
+        match scanner.scan_root(rule).await {
+            Ok(rep) => reports.push(rep),
+            Err(err) => reports.push(ScanReport {
+                root_path: rule.path.clone(),
+                errors: vec![err.to_string()],
+                ..Default::default()
+            }),
+        }
     }
     Ok(Json(reports))
 }

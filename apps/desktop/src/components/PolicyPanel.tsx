@@ -43,10 +43,21 @@ export const PolicyPanel: React.FC<PolicyPanelProps> = ({
     setMappings(node?.path_mappings ?? []);
   }, [node]);
 
+  const sanitizePathInput = (rawPath: string): string => {
+    const trimmed = rawPath.trim();
+    if (
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    ) {
+      return trimmed.slice(1, -1).trim();
+    }
+    return trimmed;
+  };
+
   const appendRootPath = (rawPath: string, current: RootPathRule[]): RootPathRule[] | null => {
-    const clean = rawPath.trim();
+    const clean = sanitizePathInput(rawPath);
     if (!clean) return null;
-    if (current.some((r) => r.path === clean)) {
+    if (current.some((r) => r.path.toLowerCase() === clean.toLowerCase())) {
       return null;
     }
     return [
@@ -74,7 +85,7 @@ export const PolicyPanel: React.FC<PolicyPanelProps> = ({
   };
 
   const handleAddRoot = () => {
-    const clean = newRootPath.trim();
+    const clean = sanitizePathInput(newRootPath);
     if (!clean) return;
     const next = appendRootPath(clean, roots);
     if (!next) {
@@ -99,8 +110,13 @@ export const PolicyPanel: React.FC<PolicyPanelProps> = ({
         const reports = await api.triggerScan();
         const added = reports.reduce((acc, r) => acc + r.added, 0);
         const updated = reports.reduce((acc, r) => acc + r.updated, 0);
+        const allErrors = reports.flatMap((r) => r.errors);
         onUpdated();
-        onNotify(`Saved & scanned: +${added} added, ${updated} updated`);
+        if (allErrors.length > 0) {
+          onNotify(`Scanned (+${added}, ${updated} upd) · Error: ${allErrors[0]}`);
+        } else {
+          onNotify(`Saved & scanned: +${added} added, ${updated} updated`);
+        }
       } else {
         onUpdated();
         onNotify('Saved node watch roots & SMB path mappings');
