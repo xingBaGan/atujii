@@ -48,6 +48,64 @@ impl FfmpegVideoPipeline {
             .as_deref()
             .ok_or(IndexerError::MissingTool("ffprobe"))
     }
+
+    async fn extract_frame_internal(
+        &self,
+        video_path: &Path,
+        timestamp_ms: i64,
+        output_path: &Path,
+        max_width: Option<u32>,
+    ) -> Result<(), IndexerError> {
+        let ffmpeg = self.require_ffmpeg()?;
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let build_args = |seek_flag: &str, seek_val: String| -> Vec<String> {
+            let mut args = vec![
+                "-hide_banner".into(),
+                "-y".into(),
+                seek_flag.into(),
+                seek_val,
+                "-i".into(),
+                video_path.to_string_lossy().into_owned(),
+            ];
+            if let Some(w) = max_width {
+                args.push("-vf".into());
+                args.push(format!("scale={w}:-2:flags=lanczos"));
+            }
+            args.extend([
+                "-frames:v".into(),
+                "1".into(),
+                "-q:v".into(),
+                "1".into(),
+                output_path.to_string_lossy().into_owned(),
+            ]);
+            args
+        };
+
+        let sec = format!("{:.3}", timestamp_ms.max(0) as f64 / 1000.0);
+        let _ = std::fs::remove_file(output_path);
+        run_command_checked("ffmpeg", ffmpeg, &build_args("-ss", sec)).await?;
+
+        // When seeking right at or past EOF (e.g. `ts == duration_ms`), FFmpeg exits 0 without
+        // writing any frame file. Fall back cleanly to the last decodable frame before EOF.
+        if !output_path.is_file() {
+            let _ = run_command_checked("ffmpeg", ffmpeg, &build_args("-sseof", "-0.150".into()))
+                .await;
+        }
+        if !output_path.is_file() {
+            run_command_checked("ffmpeg", ffmpeg, &build_args("-ss", "0.000".into())).await?;
+        }
+        if !output_path.is_file() {
+            return Err(IndexerError::InvalidInput(format!(
+                "ffmpeg produced no video frame at {}ms for '{}'",
+                timestamp_ms,
+                video_path.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -508,14 +566,26 @@ impl VideoPipeline for FfmpegVideoPipeline {
         }
         let (cols, rows) = parse_grid_spec(grid)?;
         let count = (cols * rows) as usize;
+        let tile_w = (1280 / cols).max(240);
 
-        let span = (end_ms - start_ms).max(0);
+        // Clamp timestamps slightly inside EOF so the final grid tile never seeks past the last frame
+        let (safe_start, safe_end) = match self.probe(video_path).await {
+            Ok(info) if info.duration_ms.unwrap_or(0) > 0 => {
+                let max_valid = info.duration_ms.unwrap().saturating_sub(50);
+                let s = start_ms.clamp(0, max_valid);
+                let e = end_ms.clamp(s, max_valid);
+                (s, e)
+            }
+            _ => (start_ms.max(0), end_ms.max(start_ms.max(0))),
+        };
+
+        let span = (safe_end - safe_start).max(0);
         let mut timestamps = Vec::with_capacity(count);
         for i in 0..count {
             let ts = if count == 1 || span == 0 {
-                start_ms
+                safe_start
             } else {
-                start_ms + (span * i as i64) / (count as i64 - 1)
+                safe_start + (span * i as i64) / (count as i64 - 1)
             };
             timestamps.push(ts);
         }
@@ -523,12 +593,13 @@ impl VideoPipeline for FfmpegVideoPipeline {
         let temp_dir = std::env::temp_dir().join(format!("atujii_cs_{}", new_uuid_v7()));
         std::fs::create_dir_all(&temp_dir)?;
 
-        // Extract individual frames at each timestamp
+        // Extract pre-scaled tiles directly in FFmpeg (avoids writing 12 full 4K/8K lossless PNGs)
         let mut frames = Vec::with_capacity(count);
         let extract_result: Result<(), IndexerError> = async {
             for (idx, &ts) in timestamps.iter().enumerate() {
                 let frame_path = temp_dir.join(format!("f_{idx:02}.png"));
-                self.extract_frame(video_path, ts, &frame_path).await?;
+                self.extract_frame_internal(video_path, ts, &frame_path, Some(tile_w))
+                    .await?;
                 let img = image::open(&frame_path)?;
                 frames.push((ts, img));
             }
@@ -540,7 +611,6 @@ impl VideoPipeline for FfmpegVideoPipeline {
         extract_result?;
 
         // Compose crisp contact sheet (1280px wide target, aspect-preserving tiles, dark gutters)
-        let tile_w = (1280 / cols).max(240);
         let first_aspect = frames
             .first()
             .map(|(_, im)| im.width() as f64 / im.height().max(1) as f64)
@@ -579,27 +649,8 @@ impl VideoPipeline for FfmpegVideoPipeline {
         timestamp_ms: i64,
         output_path: &Path,
     ) -> Result<(), IndexerError> {
-        let ffmpeg = self.require_ffmpeg()?;
-        if let Some(parent) = output_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let sec = format!("{:.3}", timestamp_ms.max(0) as f64 / 1000.0);
-        let args = vec![
-            "-hide_banner".into(),
-            "-y".into(),
-            "-ss".into(),
-            sec,
-            "-i".into(),
-            video_path.to_string_lossy().into_owned(),
-            "-frames:v".into(),
-            "1".into(),
-            "-q:v".into(),
-            "1".into(),
-            output_path.to_string_lossy().into_owned(),
-        ];
-
-        run_command_checked("ffmpeg", ffmpeg, &args).await?;
-        Ok(())
+        self.extract_frame_internal(video_path, timestamp_ms, output_path, None)
+            .await
     }
 
     async fn extract_clip(

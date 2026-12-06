@@ -514,4 +514,20 @@ async fn green_screen_meme_video_skips_empty_midpoint_and_captures_peak_action()
         shots[summary.best_shot_index].keyframe_ms >= 2_300,
         "best_shot_index should point to the non-empty action frame"
     );
+
+    // Verify 4x3 Contact Sheet and extract_frame handle exact EOF / past-EOF timestamps cleanly
+    let sheet_path = tmp.path().join("contact_sheet.png");
+    let sheet_ts = pipeline
+        .render_contact_sheet(&video_path, 0, 4_000, "4x3", &sheet_path)
+        .await
+        .unwrap();
+    assert_eq!(sheet_ts.len(), 12);
+    assert!(sheet_path.is_file());
+
+    let eof_frame = tmp.path().join("eof_frame.png");
+    pipeline
+        .extract_frame(&video_path, 4_500, &eof_frame)
+        .await
+        .unwrap();
+    assert!(eof_frame.is_file());
 }

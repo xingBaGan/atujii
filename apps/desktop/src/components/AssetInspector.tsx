@@ -139,11 +139,17 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
   const handleGenerateContactSheet = async () => {
     if (!detail) return;
     const duration = detail.asset.duration_ms ?? 10_000;
-    const startMs = Math.max(0, Math.min(playheadMs, Math.max(0, duration - 1000)));
-    const endMs = Math.min(duration, startMs + Math.min(duration, 12_000));
+    const safeMaxEnd = Math.max(0, duration - 50);
+    const startMs = Math.max(0, Math.min(playheadMs, Math.max(0, safeMaxEnd - 1000)));
+    const endMs = Math.min(safeMaxEnd, startMs + Math.min(duration, 12_000));
     setBusyAction('sheet');
     try {
-      const res = await api.generateContactSheet(detail.asset.id, startMs, Math.max(endMs, startMs + 500), '4x3');
+      const res = await api.generateContactSheet(
+        detail.asset.id,
+        startMs,
+        Math.max(endMs, startMs),
+        '4x3',
+      );
       setContactSheet(res);
       onNotify(`Rendered 4×3 Contact Sheet (${res.frame_timestamps_ms.length} frames)`);
     } catch (err) {
