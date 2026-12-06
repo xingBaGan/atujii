@@ -98,8 +98,78 @@ impl SqliteDatabase {
     }
 
     /// Runs all embedded SQL migrations under `crates/atujii-core/migrations`.
+    ///
+    /// Automatically reconciles cross-platform CRLF (`\r\n`) vs LF (`\n`) checksum differences
+    /// in `_sqlx_migrations` (for databases initialized on Windows before `.gitattributes` enforced LF)
+    /// while still rejecting genuinely modified migration SQL.
     pub async fn run_migrations(&self) -> CoreResult<()> {
-        sqlx::migrate!("./migrations").run(&self.pool).await?;
+        static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+        self.reconcile_eol_migration_checksums(&MIGRATOR).await?;
+        MIGRATOR.run(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn reconcile_eol_migration_checksums(
+        &self,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> CoreResult<()> {
+        let has_table: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if has_table.is_none() {
+            return Ok(());
+        }
+
+        let applied: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations")
+                .fetch_all(&self.pool)
+                .await?;
+
+        for (version, stored_checksum) in applied {
+            let Some(m) = migrator.iter().find(|m| m.version == version) else {
+                continue;
+            };
+            if stored_checksum.as_slice() == m.checksum.as_ref() {
+                continue;
+            }
+
+            let lf_sql = m.sql.replace("\r\n", "\n");
+            let crlf_sql = lf_sql.replace('\n', "\r\n");
+            let lf_checksum = sqlx::migrate::Migration::new(
+                m.version,
+                m.description.clone(),
+                m.migration_type,
+                lf_sql.into(),
+                m.no_tx,
+            )
+            .checksum;
+            let crlf_checksum = sqlx::migrate::Migration::new(
+                m.version,
+                m.description.clone(),
+                m.migration_type,
+                crlf_sql.into(),
+                m.no_tx,
+            )
+            .checksum;
+
+            if stored_checksum.as_slice() == lf_checksum.as_ref()
+                || stored_checksum.as_slice() == crlf_checksum.as_ref()
+            {
+                tracing::info!(
+                    version,
+                    "reconciling cross-platform CRLF/LF checksum for applied SQLx migration"
+                );
+                sqlx::query("UPDATE _sqlx_migrations SET checksum = ?1 WHERE version = ?2")
+                    .bind(m.checksum.as_ref())
+                    .bind(version)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+
         Ok(())
     }
 
@@ -127,5 +197,48 @@ impl SqliteDatabase {
     /// Builds a `SqliteVecStore` sharing this database pool.
     pub fn vector_store(&self) -> SqliteVecStore {
         SqliteVecStore::new(self.pool.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reconciles_crlf_migration_checksum_and_rejects_tampered() {
+        let db = SqliteDatabase::connect_in_memory().await.unwrap();
+        let migrator = sqlx::migrate!("./migrations");
+        let first = migrator.iter().next().unwrap();
+
+        // Simulate a database originally initialized on Windows with CRLF line endings
+        let crlf_sql = first.sql.replace("\r\n", "\n").replace('\n', "\r\n");
+        let crlf_checksum = sqlx::migrate::Migration::new(
+            first.version,
+            first.description.clone(),
+            first.migration_type,
+            crlf_sql.into(),
+            first.no_tx,
+        )
+        .checksum;
+
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ?1 WHERE version = ?2")
+            .bind(crlf_checksum.as_ref())
+            .bind(first.version)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        // Should reconcile CRLF -> LF transparently
+        db.run_migrations().await.unwrap();
+
+        // Genuine tampering must still fail
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = ?1 WHERE version = ?2")
+            .bind(&[0xde_u8, 0xad, 0xbe, 0xef][..])
+            .bind(first.version)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        assert!(db.run_migrations().await.is_err());
     }
 }
