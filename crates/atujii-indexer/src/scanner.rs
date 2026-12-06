@@ -251,11 +251,6 @@ impl IncrementalScanner {
             .map(|n| n.root_paths.len() > 1)
             .unwrap_or(false);
 
-        if !is_multi_root {
-            let existing = self.metadata.get_asset_by_path(&self.node_id, inner_rel).await?;
-            return Ok((inner_rel.to_string(), existing));
-        }
-
         let prefixed = format!("{}/{}", root_namespace_prefix(&rule.path), inner_rel);
         if let Some(existing) = self
             .metadata
@@ -263,6 +258,11 @@ impl IncrementalScanner {
             .await?
         {
             return Ok((prefixed, Some(existing)));
+        }
+
+        if !is_multi_root {
+            let existing = self.metadata.get_asset_by_path(&self.node_id, inner_rel).await?;
+            return Ok((inner_rel.to_string(), existing));
         }
 
         // Preserve legacy unprefixed records previously scanned when only the 1st root existed

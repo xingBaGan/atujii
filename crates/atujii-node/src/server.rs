@@ -7,7 +7,7 @@ use atujii_ai::{EmbeddingProvider, resolve_execution_provider};
 use atujii_core::{AssetListFilter, FtsSearchQuery, JobQueue, MetadataStore, SqliteDatabase};
 use atujii_indexer::{
     DiscoveredTools, IncrementalScanner, Model3dPipeline, ScanReport, VideoPipeline,
-    resolve_asset_local_path,
+    resolve_asset_local_path, root_namespace_prefix,
 };
 use atujii_mcp::{AtujiiMcpServer, McpContext, build_streamable_http_service};
 use atujii_proto::{
@@ -21,7 +21,7 @@ use atujii_proto::{
 };
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -71,6 +71,7 @@ struct ListAssetsParams {
     space_id: Option<String>,
     visibility: Option<String>,
     license: Option<String>,
+    root_path: Option<String>,
     tag: Option<String>,
     color: Option<String>,
     #[serde(default = "default_color_precision")]
@@ -80,6 +81,18 @@ struct ListAssetsParams {
     limit: usize,
     #[serde(default)]
     offset: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RootFolderSummary {
+    pub path: String,
+    pub name: String,
+    pub asset_count: usize,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TriggerScanBody {
+    root_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,29 +219,29 @@ pub async fn bootstrap_node_state(
     let gpu_backend = has_gpu.then(|| backend.fallback_chain[0].to_string());
     let capabilities = tools.to_capabilities(has_gpu, gpu_backend);
 
-    let mut roots = cfg.storage.watch_roots.clone();
-    // Preserve any roots previously added via UI if not already in config.toml
-    if let Ok(Some(existing)) = db.get_node(&cfg.node.id).await {
-        for r in existing.root_paths {
-            if !roots.iter().any(|cur| cur.path == r.path) {
-                roots.push(r);
-            }
-        }
-    }
+    let existing_node = db.get_node(&cfg.node.id).await.ok().flatten();
+    let mut roots = if let Some(ref existing) = existing_node {
+        // SQLite `nodes.root_paths` is the source of truth once bootstrapped so roots
+        // removed in the UI never resurrect from config.toml on the next restart.
+        existing.root_paths.clone()
+    } else {
+        cfg.storage.watch_roots.clone()
+    };
     for r in extra_roots {
-        if !roots.iter().any(|existing| existing.path == r.path) {
+        let key = normalize_root_cmp_key(&r.path);
+        if !roots
+            .iter()
+            .any(|existing| normalize_root_cmp_key(&existing.path) == key)
+        {
             roots.push(r.clone());
         }
     }
 
-    let mut path_mappings = cfg.storage.path_mappings.clone();
-    if let Ok(Some(existing)) = db.get_node(&cfg.node.id).await {
-        for m in existing.path_mappings {
-            if !path_mappings.iter().any(|cur| cur.client_id == m.client_id) {
-                path_mappings.push(m);
-            }
-        }
-    }
+    let path_mappings = if let Some(ref existing) = existing_node {
+        existing.path_mappings.clone()
+    } else {
+        cfg.storage.path_mappings.clone()
+    };
 
     let node = Node {
         id: cfg.node.id.clone(),
@@ -289,6 +302,7 @@ pub fn build_router(
         .route("/health", get(health_handler))
         .route("/api/v1/node", get(node_info_handler))
         .route("/api/v1/node/roots", put(update_node_roots_handler))
+        .route("/api/v1/node/roots/summary", get(roots_summary_handler))
         .route("/api/v1/spaces", get(list_spaces_handler).post(create_space_handler))
         .route("/api/v1/assets", get(list_assets_handler))
         .route("/api/v1/assets/search", get(rest_search_handler))
@@ -311,7 +325,10 @@ pub fn build_router(
             config.node.bearer_token.clone(),
             bearer_auth_middleware,
         ))
-        .layer(CorsLayer::permissive())
+        .layer(
+            CorsLayer::permissive()
+                .expose_headers([HeaderName::from_static("x-atujii-pruned-assets")]),
+        )
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -401,10 +418,86 @@ fn sanitize_root_path(raw: &str) -> String {
     unquoted.to_string()
 }
 
+fn normalize_root_cmp_key(raw: &str) -> String {
+    let mut s = sanitize_root_path(raw).replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    let bytes = s.as_bytes();
+    let is_windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if cfg!(target_os = "windows") || is_windows_drive {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+fn root_display_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if base.is_empty() {
+        raw.trim().to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+/// Determines whether an asset's stored `rel_path` belongs to `target_root` within `all_roots`.
+///
+/// - Prefixed multi-root paths (`<folder>@<hash8>/...`) match their exact owning root.
+/// - Legacy unprefixed paths belong to `all_roots[0]`.
+fn asset_belongs_to_root(rel_path: &str, target_root: &str, all_roots: &[RootPathRule]) -> bool {
+    let target_prefix = format!("{}/", root_namespace_prefix(target_root));
+    if rel_path.starts_with(&target_prefix) {
+        return true;
+    }
+
+    // If rel_path explicitly carries another root's prefix, it does not belong to target_root
+    let has_other_root_prefix = all_roots.iter().any(|r| {
+        let p = format!("{}/", root_namespace_prefix(&r.path));
+        rel_path.starts_with(&p)
+    });
+    if has_other_root_prefix {
+        return false;
+    }
+
+    // Legacy unprefixed asset -> owned by the primary root (`all_roots[0]`)
+    all_roots
+        .first()
+        .map(|first| normalize_root_cmp_key(&first.path) == normalize_root_cmp_key(target_root))
+        .unwrap_or(false)
+}
+
+async fn list_all_node_assets(
+    db: &SqliteDatabase,
+    node_id: &str,
+) -> Result<Vec<Asset>, (StatusCode, String)> {
+    let mut all = Vec::new();
+    let mut offset = 0usize;
+    const PAGE: usize = 500;
+    loop {
+        let batch = db
+            .list_assets(&AssetListFilter {
+                limit: PAGE,
+                offset,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let fetched = batch.len();
+        all.extend(batch.into_iter().filter(|a| a.node_id == node_id));
+        if fetched < PAGE {
+            break;
+        }
+        offset += PAGE;
+    }
+    Ok(all)
+}
+
 async fn update_node_roots_handler(
     State(state): State<AppState>,
     Json(body): Json<UpdateNodeRootsBody>,
-) -> Result<Json<Node>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let mut node = state
         .db
         .get_node(&state.config.node.id)
@@ -412,23 +505,33 @@ async fn update_node_roots_handler(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "local node not registered".to_string()))?;
 
+    let old_roots = node.root_paths.clone();
+
     let mut cleaned_roots: Vec<RootPathRule> = Vec::with_capacity(body.root_paths.len());
     for mut rule in body.root_paths {
         rule.path = sanitize_root_path(&rule.path);
         if rule.path.is_empty() {
             continue;
         }
-        let dup = cleaned_roots.iter().any(|existing| {
-            if cfg!(target_os = "windows") {
-                existing.path.eq_ignore_ascii_case(&rule.path)
-            } else {
-                existing.path == rule.path
-            }
-        });
+        let key = normalize_root_cmp_key(&rule.path);
+        let dup = cleaned_roots
+            .iter()
+            .any(|existing| normalize_root_cmp_key(&existing.path) == key);
         if !dup {
             cleaned_roots.push(rule);
         }
     }
+
+    let removed_roots: Vec<RootPathRule> = old_roots
+        .iter()
+        .filter(|old| {
+            let old_key = normalize_root_cmp_key(&old.path);
+            !cleaned_roots
+                .iter()
+                .any(|cur| normalize_root_cmp_key(&cur.path) == old_key)
+        })
+        .cloned()
+        .collect();
 
     node.root_paths = cleaned_roots;
     if let Some(mappings) = body.path_mappings {
@@ -441,7 +544,73 @@ async fn update_node_roots_handler(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    Ok(Json(node))
+    // Cascade-prune indexed records (assets, shots, views, vectors, FTS5, jobs, and proxy caches)
+    // belonging to any removed root — NEVER touches original user files on disk.
+    let mut pruned_assets = 0usize;
+    if !removed_roots.is_empty() {
+        let all_assets = list_all_node_assets(&state.db, &node.id).await?;
+        for asset in all_assets {
+            let owned_by_removed = removed_roots
+                .iter()
+                .any(|rem| asset_belongs_to_root(&asset.rel_path, &rem.path, &old_roots));
+            if owned_by_removed
+                && state
+                    .db
+                    .delete_asset(&asset.id)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                pruned_assets += 1;
+                let _ =
+                    tokio::fs::remove_dir_all(state.cache_dir.join("shots").join(&asset.id)).await;
+                let _ =
+                    tokio::fs::remove_dir_all(state.cache_dir.join("3d_views").join(&asset.id))
+                        .await;
+            }
+        }
+    }
+
+    let mut resp = Json(node).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&pruned_assets.to_string()) {
+        resp.headers_mut().insert("x-atujii-pruned-assets", hv);
+    }
+    Ok(resp)
+}
+
+async fn roots_summary_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<RootFolderSummary>>, (StatusCode, String)> {
+    let node = state
+        .db
+        .get_node(&state.config.node.id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "local node not registered".to_string()))?;
+
+    let all_assets = list_all_node_assets(&state.db, &node.id).await?;
+    let mut counts = vec![0usize; node.root_paths.len()];
+
+    for asset in &all_assets {
+        for (idx, root) in node.root_paths.iter().enumerate() {
+            if asset_belongs_to_root(&asset.rel_path, &root.path, &node.root_paths) {
+                counts[idx] += 1;
+                break;
+            }
+        }
+    }
+
+    let summaries = node
+        .root_paths
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| RootFolderSummary {
+            path: r.path.clone(),
+            name: root_display_name(&r.path),
+            asset_count: counts[idx],
+        })
+        .collect();
+
+    Ok(Json(summaries))
 }
 
 async fn list_spaces_handler(
@@ -536,12 +705,18 @@ async fn list_assets_handler(
         filter.licenses.push(parsed);
     }
 
-    // Overfetch slightly when applying in-memory tag/color/rating filters
-    let has_post_filter =
-        params.tag.is_some() || params.color.is_some() || params.min_rating.is_some();
+    // Overfetch when applying in-memory tag/color/rating/root_path filters
+    let has_post_filter = params.tag.is_some()
+        || params.color.is_some()
+        || params.min_rating.is_some()
+        || params.root_path.is_some();
     let requested_limit = filter.limit;
     if has_post_filter {
-        filter.limit = (requested_limit * 4).min(1000);
+        filter.limit = if params.root_path.is_some() {
+            5000
+        } else {
+            (requested_limit * 4).min(1000)
+        };
     }
 
     let mut assets = state
@@ -549,6 +724,13 @@ async fn list_assets_handler(
         .list_assets(&filter)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Some(ref root_q) = params.root_path
+        && !root_q.trim().is_empty()
+        && let Ok(Some(node)) = state.db.get_node(&state.config.node.id).await
+    {
+        assets.retain(|a| asset_belongs_to_root(&a.rel_path, root_q, &node.root_paths));
+    }
 
     if let Some(ref tag_q) = params.tag {
         let needle = tag_q.trim().to_ascii_lowercase();
@@ -1042,17 +1224,25 @@ async fn list_jobs_handler(
 
 async fn trigger_scan_handler(
     State(state): State<AppState>,
+    body: Option<Json<TriggerScanBody>>,
 ) -> Result<Json<Vec<ScanReport>>, (StatusCode, String)> {
     // Prefer live roots from SQLite `nodes` table so UI-added roots scan immediately
-    let roots = state
+    let mut roots = state
         .db
         .get_node(&state.config.node.id)
         .await
         .ok()
         .flatten()
         .map(|n| n.root_paths)
-        .filter(|r| !r.is_empty())
         .unwrap_or_else(|| state.config.storage.watch_roots.clone());
+
+    if let Some(Json(payload)) = body
+        && let Some(target_root) = payload.root_path
+        && !target_root.trim().is_empty()
+    {
+        let target_key = normalize_root_cmp_key(&target_root);
+        roots.retain(|r| normalize_root_cmp_key(&r.path) == target_key);
+    }
 
     let scanner = IncrementalScanner::new(
         state.config.node.id.clone(),
@@ -1112,5 +1302,57 @@ mod tests {
     fn matches_similar_hex_colors() {
         assert!(is_similar_hex_color("#FF2A85", "#F83080", 0.9));
         assert!(!is_similar_hex_color("#000000", "#FFFFFF", 0.5));
+    }
+
+    #[test]
+    fn root_ownership_separates_prefixed_and_legacy_assets() {
+        let roots = vec![
+            RootPathRule {
+                path: "K:/dataset/animesfw".to_string(),
+                default_space_id: "personal".to_string(),
+                default_visibility: Visibility::Private,
+                default_license: License::Private,
+            },
+            RootPathRule {
+                path: "E:/memes/greenscreen".to_string(),
+                default_space_id: "personal".to_string(),
+                default_visibility: Visibility::Private,
+                default_license: License::Private,
+            },
+        ];
+
+        let meme_rel = format!("{}/cat.mp4", root_namespace_prefix("E:/memes/greenscreen"));
+        // Legacy unprefixed asset belongs ONLY to primary root[0]
+        assert!(asset_belongs_to_root("girl_01.png", "K:/dataset/animesfw", &roots));
+        assert!(!asset_belongs_to_root("girl_01.png", "E:/memes/greenscreen", &roots));
+        // Prefixed asset belongs ONLY to root[1]
+        assert!(!asset_belongs_to_root(&meme_rel, "K:/dataset/animesfw", &roots));
+        assert!(asset_belongs_to_root(&meme_rel, "E:/memes/greenscreen", &roots));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_does_not_resurrect_ui_deleted_roots() {
+        let db = SqliteDatabase::connect_in_memory().await.unwrap();
+        let mut cfg = NodeConfig::default();
+        cfg.storage.watch_roots = vec![RootPathRule {
+            path: "K:/dataset/animesfw".to_string(),
+            default_space_id: "personal".to_string(),
+            default_visibility: Visibility::Private,
+            default_license: License::Private,
+        }];
+        let tools = DiscoveredTools::default();
+
+        // First boot seeds from config.toml
+        let n1 = bootstrap_node_state(&db, &cfg, &tools, &[]).await.unwrap();
+        assert_eq!(n1.root_paths.len(), 1);
+
+        // User removes the root in UI
+        let mut updated = n1;
+        updated.root_paths.clear();
+        db.upsert_node(&updated).await.unwrap();
+
+        // Next boot must keep root_paths empty rather than resurrecting config.toml's deleted root
+        let n2 = bootstrap_node_state(&db, &cfg, &tools, &[]).await.unwrap();
+        assert!(n2.root_paths.is_empty());
     }
 }

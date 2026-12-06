@@ -3,7 +3,9 @@ import {
   Activity,
   Cloud,
   Cpu,
+  Folder,
   FolderCog,
+  FolderPlus,
   GitBranch,
   HardDrive,
   Languages,
@@ -12,6 +14,7 @@ import {
   Search,
   Server,
   Star,
+  Trash2,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -34,6 +37,7 @@ import type {
   License,
   Modality,
   NodeInfo,
+  RootFolderSummary,
   Space,
   Visibility,
 } from './types';
@@ -84,6 +88,7 @@ export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>('gallery');
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [node, setNode] = useState<NodeInfo | null>(null);
+  const [rootSummaries, setRootSummaries] = useState<RootFolderSummary[]>([]);
   const [spaces, setSpaces] = useState<Space[]>([]);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
@@ -91,12 +96,15 @@ export const App: React.FC = () => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [dropActive, setDropActive] = useState(false);
+  const [pendingRemoveFolder, setPendingRemoveFolder] = useState<RootFolderSummary | null>(null);
+  const [removingFolder, setRemovingFolder] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [extractTriggerSeq, setExtractTriggerSeq] = useState(0);
   const isDraggingOutRef = useRef(false);
 
   // Filters
   const [searchQuery, setSearchQuery] = useState('');
+  const [rootFilter, setRootFilter] = useState<string | null>(null);
   const [modalityFilter, setModalityFilter] = useState<Modality | 'all'>('all');
   const [visibilityFilter, setVisibilityFilter] = useState<Visibility | 'all'>('all');
   const [licenseFilter, setLicenseFilter] = useState<License | 'all'>('all');
@@ -141,10 +149,21 @@ export const App: React.FC = () => {
 
   const refreshMetadata = useCallback(async () => {
     try {
-      const [h, n, sp] = await Promise.all([api.health(), api.getNode(), api.listSpaces()]);
+      const [h, n, sp, rs] = await Promise.all([
+        api.health(),
+        api.getNode(),
+        api.listSpaces(),
+        api.listRootSummaries().catch(() => [] as RootFolderSummary[]),
+      ]);
       setHealth(h);
       setNode(n);
       setSpaces(sp);
+      setRootSummaries(rs);
+      setRootFilter((prev) => {
+        if (!prev) return null;
+        const stillExists = rs.some((r) => r.path.toLowerCase() === prev.toLowerCase());
+        return stillExists ? prev : null;
+      });
     } catch {
       setHealth(null);
     }
@@ -165,6 +184,7 @@ export const App: React.FC = () => {
           modality: modalityFilter === 'all' ? undefined : modalityFilter,
           visibility: visibilityFilter === 'all' ? undefined : visibilityFilter,
           license: licenseFilter === 'all' ? undefined : licenseFilter,
+          root_path: rootFilter ?? undefined,
           tag: tagFilter ?? undefined,
           color: colorFilter ?? undefined,
           min_rating: minRating || undefined,
@@ -182,6 +202,7 @@ export const App: React.FC = () => {
           modality: modalityFilter === 'all' ? undefined : modalityFilter,
           visibility: visibilityFilter === 'all' ? undefined : visibilityFilter,
           license: licenseFilter === 'all' ? undefined : licenseFilter,
+          root_path: rootFilter ?? undefined,
           tag: tagFilter ?? undefined,
           color: colorFilter ?? undefined,
           min_rating: minRating || undefined,
@@ -195,6 +216,7 @@ export const App: React.FC = () => {
   }, [
     api,
     searchQuery,
+    rootFilter,
     modalityFilter,
     visibilityFilter,
     licenseFilter,
@@ -268,10 +290,10 @@ export const App: React.FC = () => {
     notify(`Connected profile: ${next.baseUrl}`);
   };
 
-  const handleScan = async () => {
+  const handleScan = async (targetRoot?: string) => {
     setScanning(true);
     try {
-      const reports = await api.triggerScan();
+      const reports = await api.triggerScan(targetRoot);
       const added = reports.reduce((acc, r) => acc + r.added, 0);
       const updated = reports.reduce((acc, r) => acc + r.updated, 0);
       const allErrors = reports.flatMap((r) => r.errors);
@@ -280,11 +302,83 @@ export const App: React.FC = () => {
       } else {
         notify(`Scan finished: +${added} added, ${updated} updated`);
       }
-      await Promise.all([refreshAssets(), refreshSecondary()]);
+      await Promise.all([refreshMetadata(), refreshAssets(), refreshSecondary()]);
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err));
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleAddFolderQuick = async () => {
+    if (!TauriBridge.isDesktop()) {
+      setActiveTab('policy');
+      return;
+    }
+    const picked = await TauriBridge.pickDirectory();
+    if (!picked) return;
+    setScanning(true);
+    try {
+      const currentNode = await api.getNode();
+      const existing = currentNode.root_paths ?? [];
+      const dup = existing.some((r) => r.path.toLowerCase() === picked.toLowerCase());
+      if (!dup) {
+        await api.updateNodeRoots(
+          [
+            ...existing,
+            {
+              path: picked,
+              default_space_id: 'personal',
+              default_visibility: 'private',
+              default_license: 'private',
+            },
+          ],
+          currentNode.path_mappings,
+        );
+      }
+      const reports = await api.triggerScan(picked);
+      const added = reports.reduce((acc, r) => acc + r.added, 0);
+      const updated = reports.reduce((acc, r) => acc + r.updated, 0);
+      await Promise.all([refreshMetadata(), refreshAssets(), refreshSecondary()]);
+      setRootFilter(picked);
+      setActiveTab('gallery');
+      notify(
+        locale === 'zh'
+          ? `已接入目录（零拷贝）：+${added} 新增，${updated} 更新`
+          : `Added folder (zero copy): +${added} added, ${updated} updated`,
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleConfirmRemoveFolder = async () => {
+    if (!pendingRemoveFolder) return;
+    const target = pendingRemoveFolder;
+    setRemovingFolder(true);
+    try {
+      const currentNode = await api.getNode();
+      const remaining = (currentNode.root_paths ?? []).filter(
+        (r) => r.path.toLowerCase() !== target.path.toLowerCase(),
+      );
+      const { prunedAssets } = await api.updateNodeRoots(remaining, currentNode.path_mappings);
+      setPendingRemoveFolder(null);
+      if (rootFilter && rootFilter.toLowerCase() === target.path.toLowerCase()) {
+        setRootFilter(null);
+      }
+      setSelectedId(null);
+      await Promise.all([refreshMetadata(), refreshAssets(), refreshSecondary()]);
+      notify(
+        locale === 'zh'
+          ? `已移除目录「${target.name}」并清理 ${prunedAssets} 条索引（硬盘原文件未动）`
+          : `Removed "${target.name}" and pruned ${prunedAssets} indexed asset(s) (original files untouched)`,
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRemovingFolder(false);
     }
   };
 
@@ -437,6 +531,7 @@ export const App: React.FC = () => {
         onExtractFrame: () => setExtractTriggerSeq((s) => s + 1),
         onEscape: () => {
           setConnOpen(false);
+          setPendingRemoveFolder(null);
           setSelectedId(null);
         },
       }),
@@ -445,6 +540,7 @@ export const App: React.FC = () => {
   );
 
   const hasActiveFilters =
+    rootFilter !== null ||
     modalityFilter !== 'all' ||
     visibilityFilter !== 'all' ||
     licenseFilter !== 'all' ||
@@ -452,6 +548,11 @@ export const App: React.FC = () => {
     colorFilter !== null ||
     minRating > 0 ||
     searchQuery.trim().length > 0;
+
+  const totalIndexedAssets = useMemo(
+    () => rootSummaries.reduce((sum, r) => sum + r.asset_count, 0),
+    [rootSummaries],
+  );
 
   return (
     <div className="flex h-screen w-screen flex-col bg-studio-bg text-slate-100">
@@ -648,6 +749,101 @@ export const App: React.FC = () => {
 
           {/* Gallery Filters */}
           <div className="flex-1 space-y-4 overflow-y-auto pr-1">
+            {/* Folders / Watch Roots Quick Switcher */}
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-studio-muted">
+                  {t.foldersTitle}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleAddFolderQuick()}
+                  title={t.addRoot}
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-cyan-400 hover:bg-cyan-500/15"
+                >
+                  <FolderPlus className="h-3 w-3" />
+                </button>
+              </div>
+              <div className="space-y-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab('gallery');
+                    setRootFilter(null);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-md border px-2 py-1 text-[11px] transition ${
+                    rootFilter === null && activeTab === 'gallery'
+                      ? 'border-cyan-400/70 bg-cyan-500/15 text-cyan-200'
+                      : 'border-studio-border bg-studio-bg text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 truncate">
+                    <Folder className="h-3 w-3 shrink-0 opacity-80" />
+                    <span className="truncate">{t.allFolders}</span>
+                  </span>
+                  <span className="font-mono text-[10px] opacity-70">{totalIndexedAssets}</span>
+                </button>
+                {rootSummaries.map((folder) => {
+                  const isSelected =
+                    rootFilter !== null && rootFilter.toLowerCase() === folder.path.toLowerCase();
+                  return (
+                    <div
+                      key={folder.path}
+                      title={folder.path}
+                      className={`group flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition ${
+                        isSelected
+                          ? 'border-cyan-400/70 bg-cyan-500/15 text-cyan-200'
+                          : 'border-studio-border bg-studio-bg text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab('gallery');
+                          setRootFilter(folder.path);
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        <Folder className="h-3 w-3 shrink-0 text-cyan-400/80" />
+                        <span className="truncate">{folder.name}</span>
+                      </button>
+                      <span className="font-mono text-[10px] opacity-60 group-hover:hidden">
+                        {folder.asset_count}
+                      </span>
+                      <div className="hidden items-center gap-0.5 group-hover:flex">
+                        <button
+                          type="button"
+                          disabled={scanning}
+                          title={t.rescanFolder}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleScan(folder.path);
+                          }}
+                          className="rounded p-0.5 text-slate-400 hover:bg-slate-700 hover:text-cyan-300 disabled:opacity-40"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${scanning ? 'animate-spin' : ''}`} />
+                        </button>
+                        <button
+                          type="button"
+                          title={t.removeFolder}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPendingRemoveFolder(folder);
+                          }}
+                          className="rounded p-0.5 text-slate-400 hover:bg-rose-500/20 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+                {rootSummaries.length === 0 && (
+                  <p className="px-1 text-[10px] text-studio-muted">{t.noFoldersHint}</p>
+                )}
+              </div>
+            </div>
+
             {/* Modality Filter */}
             <div>
               <div className="mb-1.5 flex items-center justify-between">
@@ -659,6 +855,7 @@ export const App: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setSearchQuery('');
+                      setRootFilter(null);
                       setModalityFilter('all');
                       setVisibilityFilter('all');
                       setLicenseFilter('all');
@@ -893,6 +1090,51 @@ export const App: React.FC = () => {
         </div>
         <div className="truncate">{t.shortcutsHint}</div>
       </footer>
+
+      {/* Remove Folder & Prune Index Confirmation Modal */}
+      {pendingRemoveFolder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-studio-border bg-studio-panel p-5 shadow-2xl">
+            <h3 className="text-sm font-semibold text-slate-100">
+              {locale === 'zh'
+                ? `移除目录「${pendingRemoveFolder.name}」及索引？`
+                : `Remove folder "${pendingRemoveFolder.name}" & index?`}
+            </h3>
+            <p className="mt-2 break-all font-mono text-[11px] text-slate-400">
+              {pendingRemoveFolder.path}
+            </p>
+            <p className="mt-3 text-xs leading-relaxed text-slate-300">
+              {locale === 'zh'
+                ? `将从素材库移除该目录对应的 ${pendingRemoveFolder.asset_count} 条索引、向量与预览缓存。硬盘上的原素材文件不会被删除，随时可以重新拖入导入。`
+                : `This will remove ${pendingRemoveFolder.asset_count} indexed asset record(s), vectors, and proxy caches from the library. Original files on disk are NEVER deleted.`}
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={removingFolder}
+                onClick={() => setPendingRemoveFolder(null)}
+                className="rounded-lg border border-studio-border px-3 py-1.5 text-xs text-slate-300 hover:bg-studio-elevated disabled:opacity-50"
+              >
+                {locale === 'zh' ? '取消' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                disabled={removingFolder}
+                onClick={() => void handleConfirmRemoveFolder()}
+                className="rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
+              >
+                {removingFolder
+                  ? locale === 'zh'
+                    ? '清理中...'
+                    : 'Removing...'
+                  : locale === 'zh'
+                    ? '确认移除索引'
+                    : 'Remove & Prune Index'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Native Zero-Copy Folder Drop Overlay */}
       {dropActive && (

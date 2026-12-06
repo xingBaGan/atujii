@@ -25,6 +25,12 @@ export interface RootPathRule {
   default_license: License;
 }
 
+export interface RootFolderSummary {
+  path: string;
+  name: string;
+  asset_count: number;
+}
+
 export interface PathMapping {
   client_id: string;
   os: string;

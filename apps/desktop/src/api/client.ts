@@ -15,6 +15,7 @@ import type {
   Render3dPassResponse,
   RenderPass,
   ResolvedAssetPaths,
+  RootFolderSummary,
   RootPathRule,
   ScanReport,
   SearchAssetsResponse,
@@ -28,6 +29,7 @@ export interface ListAssetsQuery {
   space_id?: string;
   visibility?: Visibility;
   license?: License;
+  root_path?: string;
   tag?: string;
   color?: string;
   color_precision?: number;
@@ -110,14 +112,30 @@ export class AtujiiApiClient {
     return this.request<NodeInfo>('/api/v1/node');
   }
 
-  updateNodeRoots(rootPaths: RootPathRule[], pathMappings?: PathMapping[]): Promise<NodeInfo> {
-    return this.request<NodeInfo>('/api/v1/node/roots', {
+  listRootSummaries(): Promise<RootFolderSummary[]> {
+    return this.request<RootFolderSummary[]>('/api/v1/node/roots/summary');
+  }
+
+  async updateNodeRoots(
+    rootPaths: RootPathRule[],
+    pathMappings?: PathMapping[],
+  ): Promise<{ node: NodeInfo; prunedAssets: number }> {
+    const res = await fetch(`${this.baseUrl}/api/v1/node/roots`, {
       method: 'PUT',
+      headers: this.headers(true),
       body: JSON.stringify({
         root_paths: rootPaths,
         path_mappings: pathMappings,
       }),
     });
+    if (!res.ok) {
+      const text = await res.text().catch(() => res.statusText);
+      throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+    }
+    const prunedRaw = res.headers.get('x-atujii-pruned-assets');
+    const prunedAssets = prunedRaw ? Number.parseInt(prunedRaw, 10) || 0 : 0;
+    const node = (await res.json()) as NodeInfo;
+    return { node, prunedAssets };
   }
 
   listSpaces(): Promise<Space[]> {
@@ -137,6 +155,7 @@ export class AtujiiApiClient {
     if (query.space_id) sp.set('space_id', query.space_id);
     if (query.visibility) sp.set('visibility', query.visibility);
     if (query.license) sp.set('license', query.license);
+    if (query.root_path) sp.set('root_path', query.root_path);
     if (query.tag) sp.set('tag', query.tag);
     if (query.color) sp.set('color', query.color);
     if (query.color_precision !== undefined) {
@@ -248,8 +267,11 @@ export class AtujiiApiClient {
     return this.request<JobRecord[]>(`/api/v1/jobs?limit=${limit}`);
   }
 
-  triggerScan(): Promise<ScanReport[]> {
-    return this.request<ScanReport[]>('/api/v1/scan', { method: 'POST' });
+  triggerScan(rootPath?: string): Promise<ScanReport[]> {
+    return this.request<ScanReport[]>('/api/v1/scan', {
+      method: 'POST',
+      body: rootPath ? JSON.stringify({ root_path: rootPath }) : undefined,
+    });
   }
 
   migrateLegacyJson(rawJson: string, mediaRoot?: string): Promise<LegacyMigrationReport> {

@@ -105,21 +105,26 @@ export const PolicyPanel: React.FC<PolicyPanelProps> = ({
         setRoots(nextRoots);
         setNewRootPath('');
       }
-      await api.updateNodeRoots(nextRoots, mappings);
+      const { prunedAssets } = await api.updateNodeRoots(nextRoots, mappings);
       if (nextRoots.length > 0) {
         const reports = await api.triggerScan();
         const added = reports.reduce((acc, r) => acc + r.added, 0);
         const updated = reports.reduce((acc, r) => acc + r.updated, 0);
         const allErrors = reports.flatMap((r) => r.errors);
         onUpdated();
+        const pruneNote = prunedAssets > 0 ? ` · 已清理 ${prunedAssets} 条移除目录索引` : '';
         if (allErrors.length > 0) {
-          onNotify(`Scanned (+${added}, ${updated} upd) · Error: ${allErrors[0]}`);
+          onNotify(`Scanned (+${added}, ${updated} upd)${pruneNote} · Error: ${allErrors[0]}`);
         } else {
-          onNotify(`Saved & scanned: +${added} added, ${updated} updated`);
+          onNotify(`Saved & scanned: +${added} added, ${updated} updated${pruneNote}`);
         }
       } else {
         onUpdated();
-        onNotify('Saved node watch roots & SMB path mappings');
+        onNotify(
+          prunedAssets > 0
+            ? `已保存并清理 ${prunedAssets} 条移除目录索引（硬盘原文件未动）`
+            : 'Saved node watch roots & SMB path mappings',
+        );
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err));
