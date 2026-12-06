@@ -19,7 +19,7 @@ pub use model3d::{
 pub use pipeline::{IndexerError, Model3dPipeline, VideoPipeline, VideoProbeInfo};
 pub use scanner::{
     IncrementalScanner, ScanReport, SingleFileOutcome, classify_modality, hash_file_blake3,
-    resolve_asset_local_path,
+    resolve_asset_local_path, root_namespace_prefix,
 };
 pub use tools::{DiscoveredTools, discover_tools};
 pub use video::{FfmpegVideoPipeline, parse_grid_spec, parse_showinfo_pts_ms};

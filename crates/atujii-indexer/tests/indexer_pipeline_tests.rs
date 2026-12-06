@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use std::time::Duration;
 
-use atujii_core::{FtsSearchQuery, JobQueue, MetadataStore, SqliteDatabase};
+use atujii_core::{AssetListFilter, FtsSearchQuery, JobQueue, MetadataStore, SqliteDatabase};
 use atujii_indexer::{
-    FfmpegVideoPipeline, IncrementalScanner, VideoPipeline, discover_tools, run_root_watcher,
+    FfmpegVideoPipeline, IncrementalScanner, VideoPipeline, discover_tools,
+    resolve_asset_local_path, root_namespace_prefix, run_root_watcher,
 };
 use atujii_proto::{
     DEFAULT_OWNER_ID, DEFAULT_SPACE_ID, JobStatus, License, Modality, Node, NodeCapabilities,
@@ -327,4 +328,122 @@ async fn fs_watcher_auto_ingests_and_deletes_assets_in_real_time() {
 
     shutdown.cancel();
     let _ = handle.await;
+}
+
+#[tokio::test]
+async fn multi_root_prefix_isolates_identical_filenames_and_preserves_legacy_primary() {
+    let parent_a = TempDir::new().unwrap();
+    let parent_b = TempDir::new().unwrap();
+    // Intentionally give BOTH watch roots the exact same folder basename ("assets")
+    let root_a = parent_a.path().join("assets");
+    let root_b = parent_b.path().join("assets");
+    std::fs::create_dir_all(root_a.join("shared")).unwrap();
+    std::fs::create_dir_all(root_b.join("shared")).unwrap();
+
+    // Same relative path "shared/model.obj" with DIFFERENT contents in both roots
+    let file_a = root_a.join("shared/model.obj");
+    let file_b = root_b.join("shared/model.obj");
+    std::fs::write(&file_a, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    std::fs::write(
+        &file_b,
+        "v 0 0 0\nv 2 0 0\nv 0 2 0\nv 2 2 0\nf 1 2 3\nf 2 4 3\n",
+    )
+    .unwrap();
+
+    let rule_a = RootPathRule {
+        path: root_a.to_string_lossy().into_owned(),
+        default_space_id: DEFAULT_SPACE_ID.to_string(),
+        default_visibility: Visibility::Private,
+        default_license: License::Private,
+    };
+    let rule_b = RootPathRule {
+        path: root_b.to_string_lossy().into_owned(),
+        default_space_id: DEFAULT_SPACE_ID.to_string(),
+        default_visibility: Visibility::Private,
+        default_license: License::Private,
+    };
+
+    assert_ne!(
+        root_namespace_prefix(&rule_a.path),
+        root_namespace_prefix(&rule_b.path),
+        "roots with the same basename under different paths must get distinct prefixes"
+    );
+
+    let db = Arc::new(SqliteDatabase::connect_in_memory().await.unwrap());
+    let mut node = Node {
+        id: "node-multi-root".to_string(),
+        owner_id: DEFAULT_OWNER_ID.to_string(),
+        name: "Multi Root Node".to_string(),
+        kind: NodeKind::Local,
+        base_url: None,
+        root_paths: vec![rule_a.clone()],
+        path_mappings: Vec::new(),
+        capabilities: NodeCapabilities::default(),
+        status: NodeStatus::Online,
+        last_seen_at: Some(now_unix_ms()),
+    };
+    db.upsert_node(&node).await.unwrap();
+
+    let scanner = IncrementalScanner::new(
+        "node-multi-root",
+        DEFAULT_OWNER_ID,
+        db.clone(),
+        db.clone(),
+        None,
+    );
+
+    // Phase 1: Single-root scan stores legacy unprefixed path for root_a
+    let rep_a1 = scanner.scan_root(&rule_a).await.unwrap();
+    assert_eq!(rep_a1.added, 1);
+    let legacy_a = db
+        .get_asset_by_path("node-multi-root", "shared/model.obj")
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Phase 2: User adds a 2nd root (root_b) containing the exact same "shared/model.obj"
+    node.root_paths.push(rule_b.clone());
+    db.upsert_node(&node).await.unwrap();
+
+    // Re-scanning root_a preserves the existing legacy record without duplicating it
+    let rep_a2 = scanner.scan_root(&rule_a).await.unwrap();
+    assert_eq!(rep_a2.added, 0);
+    assert_eq!(rep_a2.skipped_unchanged, 1);
+
+    // Scanning root_b isolates its file under root_b's namespace prefix (zero collision!)
+    let rep_b1 = scanner.scan_root(&rule_b).await.unwrap();
+    assert_eq!(rep_b1.added, 1);
+
+    let all_assets = db.list_assets(&AssetListFilter::default()).await.unwrap();
+    assert_eq!(all_assets.len(), 2, "both roots' model.obj must coexist");
+
+    let expected_b_rel = format!("{}/shared/model.obj", root_namespace_prefix(&rule_b.path));
+    let asset_b = db
+        .get_asset_by_path("node-multi-root", &expected_b_rel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(legacy_a.id, asset_b.id);
+    assert_ne!(legacy_a.content_hash, asset_b.content_hash);
+
+    // Local path resolution returns the EXACT file for each root
+    assert_eq!(
+        resolve_asset_local_path(&node, &legacy_a.rel_path).unwrap(),
+        file_a
+    );
+    assert_eq!(
+        resolve_asset_local_path(&node, &asset_b.rel_path).unwrap(),
+        file_b
+    );
+
+    // Deleting root_b's file removes ONLY root_b's asset, leaving root_a untouched
+    std::fs::remove_file(&file_b).unwrap();
+    assert!(scanner.remove_missing_file(&rule_b, &file_b).await.unwrap());
+    assert!(
+        resolve_asset_local_path(&node, &asset_b.rel_path).is_none(),
+        "deleted prefixed asset must not fall back to another root's same-named file"
+    );
+    let remaining = db.list_assets(&AssetListFilter::default()).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, legacy_a.id);
 }

@@ -50,8 +50,80 @@ pub fn hash_file_blake3(path: &Path) -> io::Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Normalizes a root directory path string for deterministic hashing and cross-call equality.
+fn normalize_root_key(root_path: &str) -> String {
+    let mut s = root_path.trim().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        // Keep bare POSIX root "/" or Windows drive root "D:/" -> "D:"
+        s.pop();
+    }
+    let bytes = s.as_bytes();
+    let is_windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if cfg!(target_os = "windows") || is_windows_drive {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+/// Computes a deterministic, human-readable, collision-free POSIX namespace segment
+/// (`<folder>@<blake3_8hex>`) for a watch root directory so multiple watch roots on the
+/// same node can contain identically named files without colliding on `UNIQUE(node_id, rel_path)`.
+pub fn root_namespace_prefix(root_path: &str) -> String {
+    let key = normalize_root_key(root_path);
+    let digest = blake3::hash(key.as_bytes()).to_hex();
+    let short_hash = &digest[..8];
+
+    let trimmed = root_path.trim().trim_end_matches(['/', '\\']);
+    let raw_name = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("root")
+        .trim_end_matches(':');
+
+    let mut clean: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed_clean = clean.trim_matches(['_', '.']);
+    if trimmed_clean.is_empty() {
+        clean = "root".to_string();
+    } else if trimmed_clean.len() != clean.len() {
+        clean = trimmed_clean.to_string();
+    }
+
+    format!("{clean}@{short_hash}")
+}
+
+fn roots_match(a: &str, b: &str) -> bool {
+    normalize_root_key(a) == normalize_root_key(b)
+}
+
 /// Resolves a stored POSIX `rel_path` back into an existing OS-native local path across a node's `root_paths`.
+///
+/// Supports both root-prefixed multi-root paths (`<folder>@<hash8>/sub/file.png`) and legacy
+/// unprefixed single-root paths (`sub/file.png`).
 pub fn resolve_asset_local_path(node: &Node, rel_path: &str) -> Option<PathBuf> {
+    if let Some((prefix, inner_rel)) = rel_path.split_once('/') {
+        for root in &node.root_paths {
+            if root_namespace_prefix(&root.path) == prefix {
+                if let Ok(candidate) = join_posix_to_os(Path::new(&root.path), inner_rel)
+                    && candidate.is_file()
+                {
+                    return Some(candidate);
+                }
+                // Prefix unambiguously identified this root; do not return a same-named file from another root
+                return None;
+            }
+        }
+    }
+
     for root in &node.root_paths {
         if let Ok(candidate) = join_posix_to_os(Path::new(&root.path), rel_path)
             && candidate.is_file()
@@ -161,6 +233,53 @@ impl IncrementalScanner {
         self
     }
 
+    /// Resolves the canonical stored `rel_path` for `inner_rel` under `rule`.
+    ///
+    /// - Single-root nodes keep clean unprefixed relative paths (`clips/a.mp4`) for backwards
+    ///   compatibility and simple SMB mappings.
+    /// - Multi-root nodes isolate every root with `<folder>@<hash8>/clips/a.mp4`, while preserving
+    ///   any pre-existing legacy unprefixed record on `root_paths[0]` so adding a 2nd root never
+    ///   duplicates already-indexed assets.
+    async fn resolve_storage_rel_path(
+        &self,
+        rule: &RootPathRule,
+        inner_rel: &str,
+    ) -> Result<(String, Option<Asset>), IndexerError> {
+        let node = self.metadata.get_node(&self.node_id).await?;
+        let is_multi_root = node
+            .as_ref()
+            .map(|n| n.root_paths.len() > 1)
+            .unwrap_or(false);
+
+        if !is_multi_root {
+            let existing = self.metadata.get_asset_by_path(&self.node_id, inner_rel).await?;
+            return Ok((inner_rel.to_string(), existing));
+        }
+
+        let prefixed = format!("{}/{}", root_namespace_prefix(&rule.path), inner_rel);
+        if let Some(existing) = self
+            .metadata
+            .get_asset_by_path(&self.node_id, &prefixed)
+            .await?
+        {
+            return Ok((prefixed, Some(existing)));
+        }
+
+        // Preserve legacy unprefixed records previously scanned when only the 1st root existed
+        let is_primary_root = node
+            .as_ref()
+            .and_then(|n| n.root_paths.first())
+            .map(|first| roots_match(&first.path, &rule.path))
+            .unwrap_or(false);
+        if is_primary_root
+            && let Some(legacy) = self.metadata.get_asset_by_path(&self.node_id, inner_rel).await?
+        {
+            return Ok((inner_rel.to_string(), Some(legacy)));
+        }
+
+        Ok((prefixed, None))
+    }
+
     /// Incrementally ingests or updates a single file under `rule`, enqueuing downstream jobs if changed.
     pub async fn ingest_single_file(
         &self,
@@ -180,9 +299,9 @@ impl IncrementalScanner {
         let ext = ext_raw.to_ascii_lowercase();
 
         let root_dir = Path::new(&rule.path);
-        let rel_path = strip_root_to_posix(root_dir, path)?;
+        let inner_rel = strip_root_to_posix(root_dir, path)?;
         // Only apply hidden/system skip rules to segments INSIDE `root_dir`, never ancestor dirs
-        if rel_path.split('/').any(should_skip_entry) {
+        if inner_rel.split('/').any(should_skip_entry) {
             return Ok(SingleFileOutcome::Ignored);
         }
         let file_size = std::fs::metadata(path)?.len() as i64;
@@ -192,7 +311,7 @@ impl IncrementalScanner {
             .await
             .map_err(|e| IndexerError::InvalidInput(format!("hash task failed: {e}")))??;
 
-        let existing = self.metadata.get_asset_by_path(&self.node_id, &rel_path).await?;
+        let (rel_path, existing) = self.resolve_storage_rel_path(rule, &inner_rel).await?;
         if let Some(ref ex) = existing
             && ex.content_hash == content_hash
             && ex.file_size == file_size
@@ -352,11 +471,10 @@ impl IncrementalScanner {
         path: &Path,
     ) -> Result<bool, IndexerError> {
         let root_dir = Path::new(&rule.path);
-        let Ok(rel_path) = strip_root_to_posix(root_dir, path) else {
+        let Ok(inner_rel) = strip_root_to_posix(root_dir, path) else {
             return Ok(false);
         };
-        let Some(existing) = self.metadata.get_asset_by_path(&self.node_id, &rel_path).await?
-        else {
+        let (_, Some(existing)) = self.resolve_storage_rel_path(rule, &inner_rel).await? else {
             return Ok(false);
         };
         Ok(self.metadata.delete_asset(&existing.id).await?)
