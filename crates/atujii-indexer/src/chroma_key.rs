@@ -360,8 +360,16 @@ pub fn prepare_chroma_embedding_image(img: &DynamicImage) -> Option<(DynamicImag
         return None;
     }
 
-    let cropped = img.crop_imm(x0, y0, cw, ch).to_rgb8();
-    let mut out = RgbImage::new(cw, ch);
+    let cropped_raw = img.crop_imm(x0, y0, cw, ch);
+    // SigLIP 2 NaFlex consumes <= 256 16x16 patches; capping the cropped embedding proxy at
+    // 512px on the long edge avoids multi-second 4K PNG re-encoding with zero semantic loss.
+    let cropped = if cw.max(ch) > 512 {
+        cropped_raw.resize(512, 512, FilterType::Triangle).to_rgb8()
+    } else {
+        cropped_raw.to_rgb8()
+    };
+    let (out_w, out_h) = cropped.dimensions();
+    let mut out = RgbImage::new(out_w, out_h);
     const NEUTRAL_BG: Rgb<u8> = Rgb([128, 128, 128]);
 
     for (x, y, px) in cropped.enumerate_pixels() {

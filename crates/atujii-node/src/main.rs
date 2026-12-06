@@ -460,10 +460,7 @@ async fn main() -> Result<()> {
                     has_f3d: tools.f3d.is_some(),
                     has_blender,
                 };
-                let mut processed = 0usize;
-                while worker.process_one_job().await? {
-                    processed += 1;
-                }
+                let processed = worker.drain_all_concurrent().await?;
                 println!("Processed {processed} queued jobs.");
             }
             Ok(())

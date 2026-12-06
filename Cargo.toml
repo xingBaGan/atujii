@@ -71,3 +71,24 @@ base64 = "0.22"
 
 # Testing
 tempfile = "3.19"
+
+# Keep `tauri dev` / debug builds fast to compile while running CPU-bound image/hashing/AI
+# pixel loops (PNG/JPEG decode, BLAKE3, chroma-key, SigLIP/WD preprocessing) at near-release speed.
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.fdeflate]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+[profile.dev.package.blake3]
+opt-level = 2
+[profile.dev.package.atujii-indexer]
+opt-level = 2
+[profile.dev.package.atujii-ai]
+opt-level = 2

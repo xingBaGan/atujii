@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -511,30 +512,97 @@ impl JobWorker {
         }
     }
 
-    /// Runs the background polling loop until `shutdown` is cancelled.
+    /// Recommended worker pool concurrency based on host CPU cores (2..=4 workers so
+    /// FFmpeg video decoding, disk I/O, and GPU ONNX inference pipeline smoothly in parallel).
+    pub fn default_concurrency() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 4))
+            .unwrap_or(2)
+    }
+
+    /// Drains all claimable pending jobs concurrently (including newly enqueued downstream
+    /// `embed_siglip` jobs spawned by `video_shots` / `3d_views`) and returns the processed count.
+    pub async fn drain_all_concurrent(&self) -> Result<usize> {
+        let concurrency = Self::default_concurrency();
+        let active = Arc::new(AtomicUsize::new(0));
+        let processed = Arc::new(AtomicUsize::new(0));
+        let mut set = tokio::task::JoinSet::new();
+
+        for _ in 0..concurrency {
+            let worker = self.clone();
+            let active = active.clone();
+            let processed = processed.clone();
+            set.spawn(async move {
+                loop {
+                    active.fetch_add(1, Ordering::SeqCst);
+                    let res = worker.process_one_job().await;
+                    match res {
+                        Ok(true) => {
+                            processed.fetch_add(1, Ordering::Relaxed);
+                            active.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        Ok(false) => {
+                            let still_active = active.fetch_sub(1, Ordering::SeqCst) - 1;
+                            if still_active == 0 {
+                                // Double-check once more in case another worker enqueued a follow-up job
+                                if !worker.process_one_job().await.unwrap_or(false) {
+                                    break;
+                                }
+                                processed.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                            }
+                        }
+                        Err(err) => {
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            warn!("concurrent drain worker error: {err}");
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    }
+                }
+            });
+        }
+
+        while set.join_next().await.is_some() {}
+        Ok(processed.load(Ordering::Relaxed))
+    }
+
+    /// Runs a concurrent background worker pool until `shutdown` is cancelled.
     pub async fn run_loop(self, shutdown: CancellationToken) {
         let _ = self.recover_stale_jobs().await;
-        loop {
-            if shutdown.is_cancelled() {
-                break;
-            }
-            match self.process_one_job().await {
-                Ok(true) => continue,
-                Ok(false) => {
-                    tokio::select! {
-                        _ = shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        let concurrency = Self::default_concurrency();
+        info!(concurrency, "starting concurrent background job worker pool");
+
+        let mut set = tokio::task::JoinSet::new();
+        for worker_idx in 0..concurrency {
+            let worker = self.clone();
+            let shutdown = shutdown.clone();
+            set.spawn(async move {
+                loop {
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    match worker.process_one_job().await {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            tokio::select! {
+                                _ = shutdown.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(800)) => {}
+                            }
+                        }
+                        Err(err) => {
+                            warn!(worker_idx, "background worker error: {err}");
+                            tokio::select! {
+                                _ = shutdown.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                            }
+                        }
                     }
                 }
-                Err(err) => {
-                    warn!("background worker error: {err}");
-                    tokio::select! {
-                        _ = shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                    }
-                }
-            }
+            });
         }
-        info!("background job worker stopped");
+
+        while set.join_next().await.is_some() {}
+        info!("background job worker pool stopped");
     }
 }

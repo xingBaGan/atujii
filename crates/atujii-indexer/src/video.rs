@@ -72,7 +72,7 @@ impl FfmpegVideoPipeline {
             ];
             if let Some(w) = max_width {
                 args.push("-vf".into());
-                args.push(format!("scale={w}:-2:flags=lanczos"));
+                args.push(format!("scale='min(iw,{w})':-2:flags=lanczos"));
             }
             args.extend([
                 "-frames:v".into(),
@@ -314,8 +314,12 @@ impl VideoPipeline for FfmpegVideoPipeline {
         let info = self.probe(video_path).await?;
         let duration_ms = info.duration_ms.unwrap_or(1_000).max(1);
 
-        // Run FFmpeg scene-change filter to find cut timestamps
-        let vf = format!("select='gt(scene,{:.2})',showinfo", self.scene_threshold);
+        // Downsample to 4fps @ <=320px before scene-cut diffing: ~380x fewer pixels on 4K@60fps
+        // clips while preserving shot cut timestamps accurately.
+        let vf = format!(
+            "fps=4,scale='min(iw,320)':-2,select='gt(scene,{:.2})',showinfo",
+            self.scene_threshold
+        );
         let args = vec![
             "-hide_banner".into(),
             "-i".into(),
@@ -341,10 +345,15 @@ impl VideoPipeline for FfmpegVideoPipeline {
         // the backdrop stays flat green, so taking only the 50% midpoint can land on empty green
         // or miss the action peak. Sample 5 timestamps, skip empty green frames, and keep up to
         // 3 visually distinct peak action keyframes in chronological order.
+        // Shot keyframe proxies are capped at 768px wide (plenty for UI thumbnails, SigLIP 2
+        // NaFlex, and VLM, while avoiding 10-15MB 4K PNG encode/decode overhead on every shot).
+        const SHOT_PROXY_MAX_WIDTH: Option<u32> = Some(768);
+
         if intervals.len() == 1 && (1_200..=20_000).contains(&duration_ms) {
             let mid_ms = duration_ms / 2;
             let probe_file = asset_proxy_dir.join("shot_probe_mid.png");
-            self.extract_frame(video_path, mid_ms, &probe_file).await?;
+            self.extract_frame_internal(video_path, mid_ms, &probe_file, SHOT_PROXY_MAX_WIDTH)
+                .await?;
 
             let mid_analysis = image::open(&probe_file)
                 .ok()
@@ -372,7 +381,10 @@ impl VideoPipeline for FfmpegVideoPipeline {
                 for (k, frac) in [0.15_f64, 0.32, 0.68, 0.85].into_iter().enumerate() {
                     let ts_ms = ((duration_ms as f64) * frac).round() as i64;
                     let cand_path = asset_proxy_dir.join(format!("shot_probe_{k}.png"));
-                    if self.extract_frame(video_path, ts_ms, &cand_path).await.is_ok()
+                    if self
+                        .extract_frame_internal(video_path, ts_ms, &cand_path, SHOT_PROXY_MAX_WIDTH)
+                        .await
+                        .is_ok()
                         && let Ok(img) = image::open(&cand_path)
                     {
                         let chroma = analyze_frame_chroma(&img);
@@ -488,7 +500,8 @@ impl VideoPipeline for FfmpegVideoPipeline {
             let mut keyframe_ms = start_ms + (end_ms - start_ms) / 2;
             let proxy_file = asset_proxy_dir.join(format!("shot_{idx:04}.png"));
 
-            self.extract_frame(video_path, keyframe_ms, &proxy_file).await?;
+            self.extract_frame_internal(video_path, keyframe_ms, &proxy_file, SHOT_PROXY_MAX_WIDTH)
+                .await?;
 
             // For chroma-key shots whose midpoint landed on near-empty green/blue screen,
             // probe 25% and 75% to pick a stronger foreground frame.
@@ -501,7 +514,16 @@ impl VideoPipeline for FfmpegVideoPipeline {
                     for frac in [0.25_f64, 0.75] {
                         let cand_ms = start_ms + (((end_ms - start_ms) as f64) * frac).round() as i64;
                         let cand_file = asset_proxy_dir.join(format!("shot_{idx:04}_cand.png"));
-                        if self.extract_frame(video_path, cand_ms, &cand_file).await.is_ok() {
+                        if self
+                            .extract_frame_internal(
+                                video_path,
+                                cand_ms,
+                                &cand_file,
+                                SHOT_PROXY_MAX_WIDTH,
+                            )
+                            .await
+                            .is_ok()
+                        {
                             if let Ok(cand_img) = image::open(&cand_file) {
                                 let score = analyze_frame_chroma(&cand_img).peak_frame_score();
                                 if score > best_score {

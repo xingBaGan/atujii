@@ -92,7 +92,9 @@ impl JobQueue for SqliteDatabase {
             return Ok(None);
         }
 
-        let mut tx = self.pool().begin().await?;
+        // Acquire SQLite WAL write lock immediately so concurrent background workers never
+        // double-claim the same pending job or deadlock upgrading a deferred read transaction.
+        let mut tx = self.pool().begin_with("BEGIN IMMEDIATE").await?;
 
         let mut qb: QueryBuilder<Sqlite> =
             QueryBuilder::new("SELECT id FROM jobs WHERE status = 'pending'");
@@ -115,7 +117,7 @@ impl JobQueue for SqliteDatabase {
         let job_id: String = row.try_get("id")?;
         let now = now_unix_ms();
 
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE jobs
              SET status = 'running', attempts = attempts + 1, updated_at = ?
              WHERE id = ? AND status = 'pending'",
@@ -124,6 +126,11 @@ impl JobQueue for SqliteDatabase {
         .bind(&job_id)
         .execute(&mut *tx)
         .await?;
+
+        if updated.rows_affected() != 1 {
+            tx.commit().await?;
+            return Ok(None);
+        }
 
         let claimed = sqlx::query("SELECT * FROM jobs WHERE id = ?")
             .bind(&job_id)

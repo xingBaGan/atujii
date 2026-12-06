@@ -201,6 +201,7 @@ pub struct ScanReport {
 }
 
 /// Cross-platform incremental directory scanner (BLAKE3 dedup + POSIX relative paths + persistent job enqueueing).
+#[derive(Clone)]
 pub struct IncrementalScanner {
     node_id: String,
     owner_id: String,
@@ -506,6 +507,7 @@ impl IncrementalScanner {
                 .unwrap_or(true)
         });
 
+        let mut candidate_paths: Vec<PathBuf> = Vec::new();
         for entry in walker {
             let entry = match entry {
                 Ok(e) => e,
@@ -526,20 +528,51 @@ impl IncrementalScanner {
             {
                 continue;
             }
+            candidate_paths.push(path.to_path_buf());
+        }
 
-            report.scanned_files += 1;
-            match self.ingest_single_file(rule, path).await {
-                Ok(SingleFileOutcome::Ignored) => {}
-                Ok(SingleFileOutcome::SkippedUnchanged) => report.skipped_unchanged += 1,
-                Ok(SingleFileOutcome::Added { queued_jobs, .. }) => {
+        report.scanned_files = candidate_paths.len();
+
+        // Ingest up to 6 files concurrently (parallel BLAKE3 hashing, image metadata, and ffprobe)
+        let concurrency = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 6))
+            .unwrap_or(4);
+        let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+        let mut set = tokio::task::JoinSet::new();
+
+        for path in candidate_paths {
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|e| IndexerError::InvalidInput(format!("scan semaphore closed: {e}")))?;
+            let scanner = self.clone();
+            let rule_owned = rule.clone();
+            set.spawn(async move {
+                let _permit = permit;
+                let res = scanner.ingest_single_file(&rule_owned, &path).await;
+                (path, res)
+            });
+        }
+
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok((_, Ok(SingleFileOutcome::Ignored))) => {}
+                Ok((_, Ok(SingleFileOutcome::SkippedUnchanged))) => report.skipped_unchanged += 1,
+                Ok((_, Ok(SingleFileOutcome::Added { queued_jobs, .. }))) => {
                     report.added += 1;
                     report.queued_jobs += queued_jobs;
                 }
-                Ok(SingleFileOutcome::Updated { queued_jobs, .. }) => {
+                Ok((_, Ok(SingleFileOutcome::Updated { queued_jobs, .. }))) => {
                     report.updated += 1;
                     report.queued_jobs += queued_jobs;
                 }
-                Err(err) => report.errors.push(format!("{}: {err}", path.display())),
+                Ok((path, Err(err))) => {
+                    report.errors.push(format!("{}: {err}", path.display()));
+                }
+                Err(err) => {
+                    report.errors.push(format!("scan task panicked: {err}"));
+                }
             }
         }
 
