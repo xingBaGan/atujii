@@ -738,6 +738,7 @@ export const App: React.FC = () => {
               onUpdated={() => {
                 void refreshMetadata();
                 void refreshAssets();
+                void refreshSecondary();
               }}
               onNotify={notify}
             />

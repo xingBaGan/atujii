@@ -43,38 +43,68 @@ export const PolicyPanel: React.FC<PolicyPanelProps> = ({
     setMappings(node?.path_mappings ?? []);
   }, [node]);
 
-  const handlePickFolder = async () => {
-    const picked = await TauriBridge.pickDirectory();
-    if (picked) {
-      setNewRootPath(picked);
+  const appendRootPath = (rawPath: string, current: RootPathRule[]): RootPathRule[] | null => {
+    const clean = rawPath.trim();
+    if (!clean) return null;
+    if (current.some((r) => r.path === clean)) {
+      return null;
     }
-  };
-
-  const handleAddRoot = () => {
-    const clean = newRootPath.trim();
-    if (!clean) return;
-    if (roots.some((r) => r.path === clean)) {
-      onNotify('Directory already configured');
-      return;
-    }
-    setRoots([
-      ...roots,
+    return [
+      ...current,
       {
         path: clean,
         default_space_id: 'personal',
         default_visibility: 'private',
         default_license: 'private',
       },
-    ]);
+    ];
+  };
+
+  const handlePickFolder = async () => {
+    const picked = await TauriBridge.pickDirectory();
+    if (!picked) return;
+    const next = appendRootPath(picked, roots);
+    if (next) {
+      setRoots(next);
+      setNewRootPath('');
+      onNotify(`Added folder: ${picked} (click Save Policy to scan)`);
+    } else {
+      onNotify('Directory already configured');
+    }
+  };
+
+  const handleAddRoot = () => {
+    const clean = newRootPath.trim();
+    if (!clean) return;
+    const next = appendRootPath(clean, roots);
+    if (!next) {
+      onNotify('Directory already configured');
+      return;
+    }
+    setRoots(next);
     setNewRootPath('');
   };
 
   const handleSaveNodePolicy = async () => {
     setSaving(true);
     try {
-      await api.updateNodeRoots(roots, mappings);
-      onUpdated();
-      onNotify('Saved node watch roots & SMB path mappings');
+      const pending = appendRootPath(newRootPath, roots);
+      const nextRoots = pending ?? roots;
+      if (pending) {
+        setRoots(nextRoots);
+        setNewRootPath('');
+      }
+      await api.updateNodeRoots(nextRoots, mappings);
+      if (nextRoots.length > 0) {
+        const reports = await api.triggerScan();
+        const added = reports.reduce((acc, r) => acc + r.added, 0);
+        const updated = reports.reduce((acc, r) => acc + r.updated, 0);
+        onUpdated();
+        onNotify(`Saved & scanned: +${added} added, ${updated} updated`);
+      } else {
+        onUpdated();
+        onNotify('Saved node watch roots & SMB path mappings');
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err));
     } finally {

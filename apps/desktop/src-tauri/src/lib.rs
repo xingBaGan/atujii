@@ -31,18 +31,126 @@ pub struct EmbeddedNodeInfo {
 
 static EMBEDDED_NODE: OnceLock<EmbeddedNodeInfo> = OnceLock::new();
 
+fn find_config_in_ancestors(start: &Path, max_depth: usize) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    for _ in 0..=max_depth {
+        let dir = cur?;
+        let candidate = dir.join("config.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn find_config_path(app_data_dir: &Path) -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("ATUJII_CONFIG") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    let app_cfg = app_data_dir.join("config.toml");
+    if app_cfg.is_file() {
+        return Some(app_cfg);
+    }
+
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(found) = find_config_in_ancestors(&cwd, 6)
+    {
+        return Some(found);
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+        && let Some(found) = find_config_in_ancestors(exe_dir, 6)
+    {
+        return Some(found);
+    }
+
+    None
+}
+
+fn resolve_relative_str(base_dir: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return raw.to_string();
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return trimmed.to_string();
+    }
+    base_dir.join(p).to_string_lossy().into_owned()
+}
+
+fn resolve_optional_path(base_dir: &Path, opt: &mut Option<String>, pathlike_only: bool) {
+    if let Some(val) = opt.as_mut() {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            return;
+        }
+        let is_pathlike = trimmed.contains('/') || trimmed.contains('\\') || base_dir.join(p).exists();
+        if !pathlike_only || is_pathlike {
+            *val = base_dir.join(p).to_string_lossy().into_owned();
+        }
+    }
+}
+
+fn resolve_config_paths(cfg: &mut NodeConfig, base_dir: &Path) {
+    cfg.storage.db_path = resolve_relative_str(base_dir, &cfg.storage.db_path);
+    cfg.storage.cache_dir = resolve_relative_str(base_dir, &cfg.storage.cache_dir);
+    for root in &mut cfg.storage.watch_roots {
+        root.path = resolve_relative_str(base_dir, &root.path);
+    }
+    cfg.ai.onnx_model_dir = resolve_relative_str(base_dir, &cfg.ai.onnx_model_dir);
+    resolve_optional_path(base_dir, &mut cfg.ai.onnx_runtime_dylib_path, true);
+    cfg.ai.wd_tagger.model_dir = resolve_relative_str(base_dir, &cfg.ai.wd_tagger.model_dir);
+    resolve_optional_path(base_dir, &mut cfg.ai.wd_tagger.model_path, false);
+    resolve_optional_path(base_dir, &mut cfg.ai.wd_tagger.tags_csv_path, false);
+    resolve_optional_path(base_dir, &mut cfg.tools.blender_worker_script, true);
+}
+
 async fn spawn_embedded_node(app_data_dir: PathBuf) -> anyhow::Result<EmbeddedNodeInfo> {
     std::fs::create_dir_all(&app_data_dir)?;
-    let cfg_path = app_data_dir.join("config.toml");
 
-    let mut cfg = if cfg_path.is_file() {
-        NodeConfig::load_from_file(&cfg_path)?
+    let mut cfg = if let Some(cfg_path) = find_config_path(&app_data_dir) {
+        let mut loaded = NodeConfig::load_from_file(&cfg_path)?;
+        if let Some(base_dir) = cfg_path.parent() {
+            resolve_config_paths(&mut loaded, base_dir);
+        }
+        info!(
+            config = %cfg_path.display(),
+            db_path = %loaded.storage.db_path,
+            model_dir = %loaded.ai.onnx_model_dir,
+            watch_roots = loaded.storage.watch_roots.len(),
+            "loaded config.toml for embedded atujii-node"
+        );
+        loaded
     } else {
         let mut default_cfg = NodeConfig::default();
         default_cfg.storage.db_path = app_data_dir.join("atujii.db").to_string_lossy().into_owned();
         default_cfg.storage.cache_dir = app_data_dir.join("cache").to_string_lossy().into_owned();
+        info!(
+            db_path = %default_cfg.storage.db_path,
+            "no config.toml found; using Tauri app data directory for embedded atujii-node"
+        );
         default_cfg
     };
+
+    if let Some(db_parent) = Path::new(&cfg.storage.db_path).parent()
+        && !db_parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(db_parent)?;
+    }
 
     // Always bind embedded node to an ephemeral localhost port so it never conflicts with standalone daemons
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
